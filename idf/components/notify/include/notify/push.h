@@ -15,18 +15,25 @@ typedef enum {
     PUSH_FILTER_TIME_DEPENDENT, /* 只发依赖时间的通道（钉钉/飞书加签） */
 } push_time_filter_t;
 
+/** 推送文案类型：短信 / 系统通知 / 来电通知（P8）。 */
+typedef enum {
+    PUSH_KIND_SMS = 0,    /* 📱短信通知 ...（保持原样） */
+    PUSH_KIND_NOTICE = 1, /* 🔔 标题 / 正文 */
+    PUSH_KIND_CALL = 2,   /* 来电：号码（仅通知，不接听） */
+} push_kind_t;
+
 /**
  * 向单个通道推送（阻塞，含重试）。
- * @param title 短信场景为发送者号码；系统通知场景为标题
- * @param is_notice false=短信通知文案，true=系统通知文案
+ * @param title 短信/来电场景为发送者号码；系统通知场景为标题
+ * @param kind  文案类型（见 push_kind_t）
  */
 bool push_send_channel(const push_channel_t *channel, int slot, const char *title,
-                       const char *message, const char *timestamp, bool is_notice);
+                       const char *message, const char *timestamp, push_kind_t kind);
 
 /** 向筛中的已启用且配置有效的通道推送。 */
 void push_send_all_filtered(int slot, const char *title, const char *message,
-                            const char *timestamp, bool is_notice, push_time_filter_t filter);
+                            const char *timestamp, push_kind_t kind, push_time_filter_t filter);
 
 /** 向所有已启用且配置有效的通道推送。 */
 void push_send_all(int slot, const char *title, const char *message, const char *timestamp,
-                   bool is_notice);
+                   push_kind_t kind);

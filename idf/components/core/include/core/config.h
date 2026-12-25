@@ -55,6 +55,7 @@ typedef struct {
 /** 每卡（slot）配置。空字符串/0 表示“未设置”，由加载时按 profile 回退旧全局键。 */
 typedef struct {
     bool enabled; /* 预留：本轮固定 true，不启用开关语义 */
+    bool call_notify; /* P8 来电通知开关，默认开启；NVS 键 sNcall */
     char label[24];       /* 显示名，可为空（P4b 页面回退“卡N”） */
     char self_phone[24];  /* 本机号码；空则启动时 AT+CNUM 自动填 */
     uint8_t operator_mode; /* 0=自动，1=手动 */
@@ -181,3 +182,6 @@ void config_sync_legacy_mirror(void);
 bool config_sender_is_admin(int slot, const char *sender);
 /** 发送者是否在号码黑名单中：本卡黑名单优先，空则全局黑名单。 */
 bool config_sender_blocked(int slot, const char *sender);
+
+/** 该槽是否开启来电通知（P8，默认开启；越界返回 false）。 */
+bool config_call_notify_enabled(int slot);

@@ -27,6 +27,8 @@
 #include "sdkconfig.h"
 
 #define AT_LINE_MAX 512
+/* 来电号码缓冲（P8）：固定 32 字节 + 结束符，不动态分配 */
+#define AT_CALL_NUMBER_MAX 32
 /* URC 队列深度（每实例，队列在堆上）：单卡 8；双卡每卡 6，两台共省约 2KB 堆
  * （6×512 vs 8×512 每实例，双实例）。队列满走同步 fallback，深度仍远大于
  * 单条短信的两行（+CMT + PDU）。 */
@@ -48,6 +50,15 @@ typedef void (*at_urc_cb_t)(void *user, const char *line);
 /** 空闲回调：at_reader 排空 URC 队列后、不在任何 AT 事务期间调用。 */
 typedef void (*at_idle_cb_t)(void *user);
 
+/**
+ * 来电回调（P8）：仅在识别到 MT 来电振铃（+CLCC dir=1 stat=4）且号码非空时触发，
+ * 同一振铃周期同一号码只回调一次。
+ *
+ * 在 URC 互斥内执行（可能来自 at_reader 或事务 fallback），**必须非阻塞**、不得发起
+ * AT 事务；caller 指向实例内固定缓冲，回调返回后可能被改写，需要保留请自行拷贝。
+ */
+typedef void (*at_call_cb_t)(void *user, int slot, const char *caller);
+
 typedef struct at_client {
     const modem_port_t *port;
 
@@ -61,9 +72,17 @@ typedef struct at_client {
     void *urc_user;
     at_idle_cb_t idle_cb;
     void *idle_user;
+    at_call_cb_t call_cb;
+    void *call_user;
 
     char line[AT_LINE_MAX];
     size_t line_len;
+
+    /* ---- 来电 URC 状态机（P8，由 urc_lock 保护）---- */
+    volatile bool call_ringing; /* 当前振铃周期有效（收到 RING 或 +CLCC 来电） */
+    bool call_notified;         /* 本周期已回调过号码（去重依据） */
+    char call_number[AT_CALL_NUMBER_MAX + 1];
+    volatile int64_t call_cycle_ms; /* 当前周期起点（ms）；超时自动解除 */
 
     /** OK 后继续等尾随数据行的窗口（来自 quirks，默认 400ms）。 */
     uint32_t ok_drain_ms;
@@ -126,6 +145,12 @@ at_result_t at_command_capture_ex(at_client_t *at, const char *cmd, const char *
                                   uint32_t timeout_ms);
 
 void at_set_urc_handler(at_client_t *at, at_urc_cb_t cb, void *user);
+
+/** 注册来电回调（P8，见 at_call_cb_t 说明）。 */
+void at_set_call_handler(at_client_t *at, at_call_cb_t cb, void *user);
+
+/** 清除当前来电振铃状态（模组重新初始化时调用，避免残留状态吞掉后续来电）。 */
+void at_call_state_reset(at_client_t *at);
 
 /**
  * 注册空闲回调（只能有一个）：at_reader 排空 URC 队列后调用。

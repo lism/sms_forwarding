@@ -4,6 +4,21 @@
 单/双卡固件共用版本号，构建目录/包名区分：
 `sms_forwarder-single-ota.bin` / `sms_forwarder-dual-ota.bin`。
 
+## 2026-12-25（P8，来电通知，代码已合入、待 soak 结束后烧录验收）
+
+- 新增来电通知：`at_client` 识别 `RING` / `+CLCC(dir=1,stat=4)` / `NO CARRIER`，
+  同一振铃周期同号码去重，90 秒超时或非 4 状态自动解除；**只通知，绝不 `ATA`/`ATH`**。
+- 来电事件经 modem → forwarder 小队列 → `notify_call`（邮件 + 全部推送通道），默认文案
+  `[联通卡] 来电：13800138000（仅通知，不接听）`；复用 `[标签]`、`{sim_slot}`/`{sim_label}`、
+  `{sender}`/`{message}` 与每卡 `self_phone`；受每卡黑名单（含 `+86` 规则）约束。
+- 每卡开关 `call_notify`（NVS `s1call`/`s2call`，默认开）；`/save`、`/status.sims[].call_notify`、
+  `/config.modems[].call_notify` 与设备页「来电通知」开关/中英文案。
+- 修补：N1 两条 modem 诊断日志补 `[S1]/[S2]`；N4 `do_init` 下发成功清零 `sms_cfg_fail_count`；
+  `/save` 的 `s1label`/`s2label`/旧 `label` 增加合法 UTF-8 与长度校验（非法如 GBK 拒绝）。
+- 文档：`idf/docs/api.md`、`idf/docs/dual-card.md`（P8 章节与真机 URC 格式）。
+- 验证状态：双卡/单卡编译通过（0 warning）；**尚未烧录到真机**（等待 72 h soak 结束），
+  拨入推送、去重/重拨、黑名单/开关、SIM2 不误报与短信回归待验收。
+
 ## 2026-12-25 公开发布（fork，双卡 P0~P7a）
 
 - 首次公开本 fork：以 `chenxuuu/sms_forwarding` @ `bf123a5` 为基线，MIT 署名保留；

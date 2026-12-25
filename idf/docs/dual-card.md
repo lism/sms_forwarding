@@ -72,6 +72,7 @@ Copy-Item idf/build-dual/sms_forwarder.bin idf/dist/sms_forwarder-dual-ota.bin
 
 - 选网/APN/本机号/标签/黑名单：设备页/后台页按卡保存（NVS `s1*` / `s2*`）；
 - 标签用于日志、通知前缀 `[标签]/[卡N]` 和推送模板 `{sim_label}`；
+- 来电通知：每卡开关（NVS `s1call`/`s2call`，默认开），Web 设备页可分别开关；
 - SIM PIN：每卡独立保存/自动解锁（后台不回显 PIN）；
 - 定时任务：每任务有 `sim`，切换任务卡时 eSIM 下拉也读该卡；
 - Web API：`/status` 的 `sims[]`、`/sendsms` `/ping` `/keepalive_http` `/flight` `/modem`、`/tasks` 等均支持 `sim`；
@@ -145,3 +146,50 @@ CSV 列：`timestamp,event,uptime_s,heap_free,heap_min,heap_largest,reset_reason
   想模拟脱网自愈请用 `AT+CFUN=0` / `AT+COPS=2`。
 - 双卡 RESET 最坏约 2 分钟（每卡硬复位 60 秒超时）；期间整机尚未重启，完成后统一重启。
 - 模组控制台是 USB-Serial/JTAG；用普通串口工具打开可能复位芯片，抓日志用 `tools/serial_capture.py`。
+
+## 9. 来电通知（P8）
+
+### 9.1 真机 URC
+
+ML307A 在 SIM1（slot0）接到来电时实测上报（SIM2 为仅数据 eSIM 漫游，预计无来电）：
+
+```text
+RING
++CLCC: 1,1,4,0,0,"13800138000",129,"",0,0
+...
+NO CARRIER
+```
+
+- `+CLCC` 字段按 3GPP TS 27.007：
+  `<call_id>,<dir>,<stat>,<mode>,<mpty>,"<number>",<type>,"<alpha>",<priority>,<privacy>`；
+- 来电振铃判据：`dir=1`（MT 被叫）、`stat=4`（incoming）；号码取第 6 字段（可能带 `+86`，按原文保留）；
+- 没有 `+CLIP` URC；`AT+CLIP?` 是本地桩。`NO CARRIER` 表示挂断/未接/拒接；平时 `AT+CLCC` 只返回 `OK`。
+- 固件**不发送 `ATA`/`ATH` 或任何接听/挂断指令**，只做通知。
+
+### 9.2 状态机与去重
+
+- 识别在 `at_client`（每 slot 独立实例）内完成，走现有 URC 分发/互斥，不阻塞 reader；回调只把
+  `(slot, caller)` 非阻塞入队给 forwarder；
+- `RING`：只记本 slot 振铃状态（日志/去重周期起点），不直接推送（此时没有号码）；
+- `+CLCC`：仅 `dir=1 && stat=4 && number 非空` 时触发一次回调；同一振铃周期同一号码只回调一次；
+- `NO CARRIER`：结束周期并清空去重；若丢失，90 秒安全超时或收到非 4 状态的 `+CLCC` 也会自动解除；
+- 模组重新初始化时清空来电状态；号码用固定 32 字节缓冲，不做动态分配。
+
+### 9.3 推送与配置
+
+- 链路：`at_client` → `modem_set_call_handler` → `forwarder` 小队列（深度 2）→ 该卡 `call_notify`
+  开关 → 该卡黑名单（复用 `config_sender_blocked`，支持去 `+86` 规则）→ `notify_call`（邮件 + 全部推送通道）；
+- 默认文案：`[联通卡] 来电：13800138000（仅通知，不接听）`（单卡无 `[标签]` 前缀）；
+- 自定义模板沿用现有推送模板变量：`{sender}`=主叫号码、`{message}`=带标签的整行文案，另有
+  `{timestamp}`、`{self_phone}`、`{sim_slot}`、`{sim_label}`；
+- 配置键：每卡 `s1call`/`s2call`（0/1，默认 1，旧配置缺键视为开启）；Web 设备页「来电通知」开关，
+  `GET /status` 的 `sims[].call_notify` 与 `GET /config` 的 `modems[].call_notify` 可读。
+
+### 9.4 顺手修补丁
+
+- N1：`at_client.c` 的「URC 队列满」与「丢弃未收完半行」两条诊断日志改用 `MODEM_LOG_LINE`，
+  双卡带 `[S1]/[S2]` 前缀（单卡逐字节不变）；
+- N4：`do_init` 中 `apply_sms_config()` 成功时清零 `sms_cfg_fail_count` / `sms_cfg_backoff_tick`
+  （原计数 >0 时写日志），避免成功后仍被降频跳过末尾复核；
+- label UTF-8：`/save` 的 `s1label`/`s2label`/旧 `label` 校验合法 UTF-8 与长度，非法（如 GBK）拒绝并提示；
+  加载 NVS 时发现非法旧标签也会忽略并记日志。

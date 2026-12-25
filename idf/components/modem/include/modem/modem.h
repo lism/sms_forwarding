@@ -102,6 +102,13 @@ typedef void (*modem_net_cb_t)(int slot, modem_net_event_t ev, const char *detai
  */
 void modem_set_net_event_handler(modem_net_cb_t cb);
 
+/**
+ * 注册来电通知回调（P8）：at_client 识别到来电号码后按 slot 上抛。
+ * 回调在 URC 分发上下文执行，**必须非阻塞**、不得发起 AT 事务。
+ */
+typedef void (*modem_call_cb_t)(int slot, const char *caller);
+void modem_set_call_handler(modem_call_cb_t cb);
+
 /** 型号/固件版本（初始化前为空串）。 */
 const char *modem_model(int slot);
 const char *modem_version(int slot);

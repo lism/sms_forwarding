@@ -88,6 +88,7 @@ static void modem_cfg_defaults(modem_cfg_t *m, int slot)
 {
     memset(m, 0, sizeof(*m));
     m->enabled = true;
+    m->call_notify = true;
     m->operator_mode = OPERATOR_MODE_AUTO;
     m->operator_act = OPERATOR_ACT_DEFAULT;
     (void)slot;
@@ -120,6 +121,20 @@ static void load_modems(void)
 
         snprintf(key, sizeof(key), "s%ulabel", i + 1);
         load_str_opt(key, m->label, sizeof(m->label));
+        /* 旧固件/外部工具可能写入 GBK 等非 UTF-8 字节：忽略非法标签，避免网页乱码 */
+        if (m->label[0] && !util_is_valid_utf8(m->label)) {
+            log_line("SIM%d 标签不是合法 UTF-8，已忽略", i + 1);
+            m->label[0] = '\0';
+        }
+
+        /* 来电通知开关：缺键（老配置）默认开启 */
+        snprintf(key, sizeof(key), "s%ucall", i + 1);
+        uint8_t call_v = 1;
+        if (nvs_get_u8(s_nvs, key, &call_v) == ESP_OK) {
+            m->call_notify = call_v != 0;
+        } else {
+            m->call_notify = true;
+        }
 
         snprintf(key, sizeof(key), "s%uself", i + 1);
         if (!load_str_opt(key, m->self_phone, sizeof(m->self_phone)) && i == legacy) {
@@ -359,6 +374,8 @@ void config_save_locked(void)
         char key[16];
         snprintf(key, sizeof(key), "s%ulabel", i + 1);
         nvs_set_str(s_nvs, key, m->label);
+        snprintf(key, sizeof(key), "s%ucall", i + 1);
+        nvs_set_u8(s_nvs, key, m->call_notify ? 1 : 0);
         snprintf(key, sizeof(key), "s%uself", i + 1);
         nvs_set_str(s_nvs, key, m->self_phone);
         snprintf(key, sizeof(key), "s%uopM", i + 1);
@@ -595,6 +612,15 @@ bool config_sender_is_admin(int slot, const char *sender)
     }
     config_unlock();
     return result;
+}
+
+bool config_call_notify_enabled(int slot)
+{
+    config_lock();
+    modem_cfg_t *m = config_modem(slot);
+    bool on = m ? m->call_notify : false;
+    config_unlock();
+    return on;
 }
 
 bool config_sender_blocked(int slot, const char *sender)

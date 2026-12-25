@@ -431,6 +431,10 @@ static bool apply_modem_cfg_fields(const char *body, app_config_t *cfg, bool *sa
         if (web_form_get(body, key, val, sizeof(val))) {
             *saw = true;
             util_trim(val);
+            if (!util_is_valid_utf8(val)) {
+                snprintf(err, err_cap, "SIM%d 标签必须是合法的 UTF-8 文本（不支持 GBK 等编码）", i + 1);
+                return false;
+            }
             if (strlen(val) >= sizeof(m->label)) {
                 snprintf(err, err_cap, "SIM%d 标签过长（最多 %u 字节）", i + 1,
                          (unsigned)(sizeof(m->label) - 1));
@@ -558,6 +562,22 @@ static bool apply_modem_cfg_fields(const char *body, app_config_t *cfg, bool *sa
                 snprintf(m->blacklist, sizeof(m->blacklist), "%s", val);
             }
         }
+
+        /* P8 来电通知开关：s1call/s2call，0/1（兼容 on/off） */
+        char call_v[8] = {0};
+        snprintf(key, sizeof(key), "s%ucall", i + 1);
+        if (web_form_get(body, key, call_v, sizeof(call_v))) {
+            if (strcmp(call_v, "1") == 0 || strcmp(call_v, "on") == 0) {
+                m->call_notify = true;
+                *saw = true;
+            } else if (strcmp(call_v, "0") == 0 || strcmp(call_v, "off") == 0) {
+                m->call_notify = false;
+                *saw = true;
+            } else {
+                snprintf(err, err_cap, "SIM%d 来电通知开关无效（应为 0 或 1）", i + 1);
+                return false;
+            }
+        }
     }
     return true;
 }
@@ -627,6 +647,28 @@ esp_err_t handler_save(httpd_req_t *req)
     }
     if (web_form_get(body, "numberBlackList", value, sizeof(value))) {
         snprintf(cfg->blacklist, sizeof(cfg->blacklist), "%s", value);
+    }
+    /* 旧版顶层 label 键（等价 slot0 标签）：与 s1label 一样校验 UTF-8 和长度 */
+    char top_label[sizeof(((modem_cfg_t *)0)->label)] = {0};
+    bool has_top_label = web_form_get(body, "label", value, sizeof(value));
+    if (has_top_label) {
+        util_trim(value);
+        if (!util_is_valid_utf8(value)) {
+            config_unlock();
+            free(body);
+            web_send_json(req, false, "标签必须是合法的 UTF-8 文本（不支持 GBK 等编码）");
+            return ESP_OK;
+        }
+        if (strlen(value) >= sizeof(top_label)) {
+            char terr[96];
+            snprintf(terr, sizeof(terr), "标签过长（最多 %u 字节）",
+                     (unsigned)(sizeof(top_label) - 1));
+            config_unlock();
+            free(body);
+            web_send_json(req, false, terr);
+            return ESP_OK;
+        }
+        snprintf(top_label, sizeof(top_label), "%s", value);
     }
 
     /* SIM PIN：空 = 保持；clear=1 清除；非空必须 4–8 位数字。这里只解析/校验，
@@ -766,6 +808,9 @@ esp_err_t handler_save(httpd_req_t *req)
     /* P4a：旧顶层字段语义=slot0，先落到 modems[0]，再叠加 sN* 新字段覆盖。 */
     modem_cfg_t *m0 = config_modem(0);
     if (m0) {
+        if (has_top_label) {
+            snprintf(m0->label, sizeof(m0->label), "%s", top_label);
+        }
         snprintf(m0->self_phone, sizeof(m0->self_phone), "%s", cfg->self_phone);
         m0->operator_mode = cfg->operator_mode;
         m0->operator_act = cfg->operator_act;
@@ -775,7 +820,7 @@ esp_err_t handler_save(httpd_req_t *req)
         snprintf(m0->apn_pass, sizeof(m0->apn_pass), "%s", cfg->apn_pass);
         snprintf(m0->blacklist, sizeof(m0->blacklist), "%s", cfg->blacklist);
     }
-    bool saw_modem_fields = false;
+    bool saw_modem_fields = has_top_label;
     char modem_err[96] = {0};
     if (!apply_modem_cfg_fields(body, cfg, &saw_modem_fields, modem_err, sizeof(modem_err))) {
         config_unlock();
@@ -955,7 +1000,7 @@ esp_err_t handler_save(httpd_req_t *req)
         sbuf_append(&items, "\n· SIM PIN（重启或重新初始化模组后生效）");
     }
     if (ch_modem && saw_modem_fields) {
-        sbuf_append(&items, "\n· 每卡配置（APN/选网/本机号/黑名单/标签，重启或重新初始化后生效）");
+        sbuf_append(&items, "\n· 每卡配置（APN/选网/本机号/黑名单/标签/来电通知，重启或重新初始化后生效）");
     }
 
     sbuf_t text;
@@ -1111,9 +1156,11 @@ esp_err_t handler_status(httpd_req_t *req)
     /* 每卡标签/本机号：出锁后再读 cfg 不安全，先复制出来。 */
     char sim_label[MODEM_SLOT_MAX][sizeof(((modem_cfg_t *)0)->label)];
     char sim_self[MODEM_SLOT_MAX][sizeof(((modem_cfg_t *)0)->self_phone)];
+    bool sim_call[MODEM_SLOT_MAX];
     for (int i = 0; i < MODEM_SLOT_MAX; i++) {
         snprintf(sim_label[i], sizeof(sim_label[i]), "%s", cfg->modems[i].label);
         snprintf(sim_self[i], sizeof(sim_self[i]), "%s", cfg->modems[i].self_phone);
+        sim_call[i] = cfg->modems[i].call_notify;
     }
     int push_count = 0;
     for (int i = 0; i < cfg->channel_count; i++) {
@@ -1150,7 +1197,9 @@ esp_err_t handler_status(httpd_req_t *req)
         util_json_escape(&out, modem_model(i));
         sbuf_append(&out, "\",\"self_phone\":\"");
         util_json_escape(&out, sim_self[i]);
-        sbuf_append(&out, "\"}");
+        sbuf_append(&out, "\",\"call_notify\":");
+        sbuf_append(&out, sim_call[i] ? "true" : "false");
+        sbuf_append(&out, "}");
     }
     sbuf_append(&out, "]}");
     httpd_resp_set_type(req, "application/json; charset=utf-8");
@@ -1222,7 +1271,8 @@ esp_err_t handler_config(httpd_req_t *req)
         append_str_field(&out, "apn_user", m->apn_user, true);
         sbuf_printf(&out, "\"apn_set\":%s,", m->apn[0] ? "true" : "false");
         append_str_field(&out, "blacklist", m->blacklist, true);
-        sbuf_printf(&out, "\"blacklist_set\":%s}", m->blacklist[0] ? "true" : "false");
+        sbuf_printf(&out, "\"blacklist_set\":%s,", m->blacklist[0] ? "true" : "false");
+        sbuf_printf(&out, "\"call_notify\":%s}", m->call_notify ? "true" : "false");
     }
     sbuf_append(&out, "],\"channels\":[");
     for (int i = 0; i < cfg->channel_count; i++) {

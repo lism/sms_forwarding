@@ -31,9 +31,9 @@
 >多张实体卡同时待机（多卡控制）、通话、拨号、开放接口、自动化（自动回复 / 自动操作） **永远不会支持**，请勿提出相关 issue 或 PR。
 
 > **本 fork 说明（双卡改造，2026-12-25）**：本仓库是 [`chenxuuu/sms_forwarding`](https://github.com/chenxuuu/sms_forwarding) 的 fork（MIT，保留原始版权与署名）。
-> **上游 README 明确写“多张实体卡同时待机（多卡控制）永远不会支持，请勿提出相关 issue 或 PR”**——本 fork 自行维护双 SIM 支持（ESP32-C3 + 2×ML307A，`CONFIG_SMSF_BOARD_DUAL_ML307A=y`）：每卡独立 APN/选网/本机号/标签/黑名单、Web 分卡、定时任务分卡、eSIM 分卡管理、自愈分卡与双卡 RESET，并新增 `GET /health` 与 72h soak 工具。单卡 profile 仍是默认。双卡构建/烧录/OTA/配置/故障语义见 [`idf/docs/dual-card.md`](idf/docs/dual-card.md)。
+> **上游 README 明确写“多张实体卡同时待机（多卡控制）永远不会支持，请勿提出相关 issue 或 PR”**——本 fork 自行维护双 SIM 支持（ESP32-C3 + 2×ML307A，`CONFIG_SMSF_BOARD_DUAL_ML307A=y`）：每卡独立 APN/选网/本机号/标签/黑名单、Web 分卡、定时任务分卡、eSIM 分卡管理、自愈分卡与双卡 RESET，并新增 `GET /health` 与 72h soak 工具。另在 P8 加入**来电通知**（模组上报的来电只推送主叫号码，不接听、不拨号，固件不发 `ATA`/`ATH`，与上游“不做通话、拨号”的边界不冲突）。单卡 profile 仍是默认。双卡构建/烧录/OTA/配置/故障语义见 [`idf/docs/dual-card.md`](idf/docs/dual-card.md)。
 >
-> **项目现状（2026-12-25）**：代码到 P7a；真机已验证单卡收信+长短信合并+推送、双卡在位/隔离、分卡配置/黑名单/发信、eSIM 分卡读取、OTA 双向；**72 h soak 进行中**；两卡真并发收信、管理员 RESET、eSIM 切换/删除、单卡 profile 上板等未验。**功耗/温度目前未实测（无电流表/示波器/热像仪）**，可用 USB 电流表后补——详见 [`idf/docs/status-and-power.md`](idf/docs/status-and-power.md)。
+> **项目现状（2026-12-25）**：代码到 P8；真机已验证单卡收信+长短信合并+推送、双卡在位/隔离、分卡配置/黑名单/发信、eSIM 分卡读取、OTA 双向；**P8 来电通知已实现并编译通过，尚未烧录真机验证**；**72 h soak 进行中**；两卡真并发收信、管理员 RESET、eSIM 切换/删除、单卡 profile 上板等未验。**功耗/温度目前未实测（无电流表/示波器/热像仪）**，可用 USB 电流表后补——详见 [`idf/docs/status-and-power.md`](idf/docs/status-and-power.md)。
 
 ## 它解决什么问题
 

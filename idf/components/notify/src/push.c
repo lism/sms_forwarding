@@ -165,7 +165,7 @@ static bool execute_once(const push_channel_t *ch, const push_request_t *req,
  * JSON 需要字面 \n（两个字符），表单编码需要真实换行，所以准备两份。
  */
 static void build_texts(const char *title, const char *message, const char *timestamp,
-                        const char *self_phone, bool is_notice, sbuf_t *json_safe, sbuf_t *plain)
+                        const char *self_phone, push_kind_t kind, sbuf_t *json_safe, sbuf_t *plain)
 {
     sbuf_t s_title, s_msg, s_time;
     sbuf_init(&s_title);
@@ -175,7 +175,11 @@ static void build_texts(const char *title, const char *message, const char *time
     util_json_escape(&s_msg, message);
     util_json_escape(&s_time, timestamp);
 
-    if (is_notice) {
+    if (kind == PUSH_KIND_CALL) {
+        /* 来电通知：message 已是「[标签] 来电：号码（仅通知，不接听）」；按原样显示 */
+        sbuf_printf(json_safe, "%s", sbuf_cstr(&s_msg));
+        sbuf_printf(plain, "%s", message);
+    } else if (kind == PUSH_KIND_NOTICE) {
         sbuf_printf(json_safe, "🔔 %s", sbuf_cstr(&s_title));
         sbuf_printf(plain, "%s", title);
         if (message[0]) {
@@ -211,7 +215,7 @@ static void build_texts(const char *title, const char *message, const char *time
 }
 
 static void build_request(const push_channel_t *ch, int slot, const char *title,
-                          const char *message, const char *timestamp, bool is_notice,
+                          const char *message, const char *timestamp, push_kind_t kind,
                           push_request_t *req)
 {
     request_init(req);
@@ -247,7 +251,7 @@ static void build_request(const push_channel_t *ch, int slot, const char *title,
     util_json_escape(&s_sim_label, sim_label);
 
     build_texts(title ? title : "", message ? message : "", timestamp ? timestamp : "", self_phone,
-                is_notice, &content, &plain);
+                kind, &content, &plain);
 
     switch (ch->type) {
     case PUSH_TYPE_POST_JSON:
@@ -416,7 +420,7 @@ static void build_request(const push_channel_t *ch, int slot, const char *title,
 }
 
 bool push_send_channel(const push_channel_t *channel, int slot, const char *title,
-                       const char *message, const char *timestamp, bool is_notice)
+                       const char *message, const char *timestamp, push_kind_t kind)
 {
     if (!channel->enabled) {
         return false;
@@ -424,7 +428,7 @@ bool push_send_channel(const push_channel_t *channel, int slot, const char *titl
     const char *name = channel->name[0] ? channel->name : "通道";
 
     push_request_t req;
-    build_request(channel, slot, title, message, timestamp, is_notice, &req);
+    build_request(channel, slot, title, message, timestamp, kind, &req);
     if (req.url.len == 0) {
         log_line("[%s] 推送 URL 为空，跳过", name);
         request_free(&req);
@@ -472,7 +476,7 @@ bool push_channel_needs_time(const push_channel_t *channel)
 }
 
 void push_send_all_filtered(int slot, const char *title, const char *message,
-                            const char *timestamp, bool is_notice, push_time_filter_t filter)
+                            const char *timestamp, push_kind_t kind, push_time_filter_t filter)
 {
     app_config_t *cfg = config_lock();
     int total = cfg->channel_count;
@@ -503,10 +507,11 @@ void push_send_all_filtered(int slot, const char *title, const char *message,
         return;
     }
 
-    log_line("=== 开始多通道推送（%d 个，%s）===", count,
-             is_notice ? "系统通知" : "短信");
+    const char *kind_name = kind == PUSH_KIND_CALL ? "来电通知"
+                            : (kind == PUSH_KIND_NOTICE ? "系统通知" : "短信");
+    log_line("=== 开始多通道推送（%d 个，%s）===", count, kind_name);
     for (int i = 0; i < count; i++) {
-        push_send_channel(&snap[i], slot, title, message, timestamp, is_notice);
+        push_send_channel(&snap[i], slot, title, message, timestamp, kind);
         vTaskDelay(pdMS_TO_TICKS(100));
     }
     log_line("=== 多通道推送完成 ===");
@@ -514,7 +519,7 @@ void push_send_all_filtered(int slot, const char *title, const char *message,
 }
 
 void push_send_all(int slot, const char *title, const char *message, const char *timestamp,
-                   bool is_notice)
+                   push_kind_t kind)
 {
-    push_send_all_filtered(slot, title, message, timestamp, is_notice, PUSH_FILTER_ALL);
+    push_send_all_filtered(slot, title, message, timestamp, kind, PUSH_FILTER_ALL);
 }

@@ -126,7 +126,8 @@ static void push_test_async(web_async_ctx_t *ctx, sbuf_t *out, const char **ctyp
 
     log_line("网页端测试推送通道: %s（类型 %u）", ch.name, (unsigned)ch.type);
     bool ok = push_send_channel(&ch, ctx->slot, "推送通道测试",
-                                "这是一条来自设备的测试消息，收到即说明该通道配置可用。", ts, true);
+                                "这是一条来自设备的测试消息，收到即说明该通道配置可用。", ts,
+                                PUSH_KIND_NOTICE);
     if (ok) {
         web_json_ok(out, "测试消息已发送到「%s」", ch.name);
     } else {

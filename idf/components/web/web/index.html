@@ -556,6 +556,19 @@ body.chan-dirty main{padding-bottom:150px}
       </div>
 
       <div class="card" style="margin-top:14px">
+        <div class="head">来电通知</div>
+        <div class="field" id="callSimRow" style="margin-top:10px;display:none"><label>哪张卡</label>
+          <select id="callSim"></select>
+        </div>
+        <div class="row" style="justify-content:space-between;margin-top:10px">
+          <span class="tip">来电时推送通知；只提醒，不会接听或挂断</span>
+          <label class="sw"><input type="checkbox" id="callNotify" checked><i></i></label>
+        </div>
+        <div class="tip" style="margin-top:8px">主叫号码命中该卡黑名单时不推送；通知文案以「来电：」开头，可通过推送通道自定义模板变量 {sender} / {message} 获取号码与整行文案。</div>
+        <div class="row" style="margin-top:10px"><button class="btn pri" data-save="call"><span class="spinner"></span>保存来电通知</button></div>
+      </div>
+
+      <div class="card" style="margin-top:14px">
         <div class="head">选网配置</div>
         <div class="grid two" style="margin-top:10px">
           <div class="field"><label>选网模式</label>
@@ -1239,7 +1252,7 @@ jsQR 1.4.0 — https://github.com/cozmo/jsQR — Apache License 2.0
   function syncSimUi(){
     var dual = dualSim();
     $('simSeg').style.display = dual ? '' : 'none';
-    ['mSimRow', 'keepSimRow', 'taskSimRow', 'selfSimRow', 'blkSimRow'].forEach(function(id){
+    ['mSimRow', 'keepSimRow', 'taskSimRow', 'selfSimRow', 'blkSimRow', 'callSimRow'].forEach(function(id){
       var el = $(id); if (el) el.style.display = dual ? '' : 'none';
     });
     $('devSimCard').style.display = dual ? '' : 'none';
@@ -1260,8 +1273,9 @@ jsQR 1.4.0 — https://github.com/cozmo/jsQR — Apache License 2.0
       fillSimSelect($('devSim'));
       fillSimSelect($('selfSim'));
       fillSimSelect($('blkSim'));
+      fillSimSelect($('callSim'));
       if (S.sim) {
-        ['devSim', 'selfSim', 'blkSim'].forEach(function(id){
+        ['devSim', 'selfSim', 'blkSim', 'callSim'].forEach(function(id){
           var el = $(id); if (el) el.value = String(S.sim);
         });
       }
@@ -1273,13 +1287,13 @@ jsQR 1.4.0 — https://github.com/cozmo/jsQR — Apache License 2.0
     S.sim = value || 0;
     LS.setItem('simPref', String(S.sim));
     if (S.sim) {
-      ['mSim', 'keepSim', 'devSim'].forEach(function(id){
+      ['mSim', 'keepSim', 'devSim', 'callSim'].forEach(function(id){
         var el = $(id); if (el) el.value = String(S.sim);
       });
     }
     syncSimUi();
     if (S.page === 'logs') { renderLogsFull(); jumpToLogBottom(); }
-    if (S.page === 'device') { loadDeviceFields(); loadSelfFields(); loadBlkFields(); loadFlightState(); }
+    if (S.page === 'device') { loadDeviceFields(); loadSelfFields(); loadBlkFields(); loadCallFields(); loadFlightState(); }
   }
   function devSimVal(){ return selSim('devSim', 1); }
   function loadDeviceFields(){
@@ -1306,6 +1320,11 @@ jsQR 1.4.0 — https://github.com/cozmo/jsQR — Apache License 2.0
     if (!S.cfg || !S.cfg.modems) return;
     var m = S.cfg.modems[selSim('blkSim', 1) - 1] || {};
     $('blacklist').value = m.blacklist || '';
+  }
+  function loadCallFields(){
+    if (!S.cfg || !S.cfg.modems) return;
+    var m = S.cfg.modems[selSim('callSim', 1) - 1] || {};
+    $('callNotify').checked = m.call_notify !== false;
   }
 
   /* ---------- 导航（固定顺序，不按使用频率重排） ---------- */
@@ -1477,6 +1496,7 @@ jsQR 1.4.0 — https://github.com/cozmo/jsQR — Apache License 2.0
       loadDeviceFields();
       loadSelfFields();
       loadBlkFields();
+      loadCallFields();
       if (cfg.admin_phone) $('kAdmin').textContent = cfg.admin_phone;
       /* 保存其它分区（邮件/账号等）时不能把用户正在编辑的通道冲掉 */
       if (!(keepChannels && S.chanDirty)) {
@@ -1653,6 +1673,7 @@ jsQR 1.4.0 — https://github.com/cozmo/jsQR — Apache License 2.0
       }
     }
     if (scope === 'label') p.append('s' + devSimVal() + 'label', ($('devLabel').value || '').trim());
+    if (scope === 'call') p.append('s' + selSim('callSim', 1) + 'call', $('callNotify').checked ? '1' : '0');
     if (scope === 'operator') {
       if (dualSim()) {
         var ds = devSimVal();
@@ -1914,6 +1935,7 @@ jsQR 1.4.0 — https://github.com/cozmo/jsQR — Apache License 2.0
         if (scope === 'operator') okMsg = '选网与 APN 已保存，重启设备后生效';
         if (scope === 'net') okMsg = '网络配置已保存，重启设备或重连 WiFi 后生效';
         if (scope === 'simpin') okMsg = 'SIM PIN 已保存，重启或重新初始化模组后生效';
+        if (scope === 'call') okMsg = '来电通知设置已保存';
         toast(okMsg, 'ok');
         /* 保存通道：以设备回读为准并清除未保存标记；保存其它分区：保留正在编辑的通道 */
         loadConfig(scope !== 'push');
@@ -2856,6 +2878,12 @@ jsQR 1.4.0 — https://github.com/cozmo/jsQR — Apache License 2.0
     '未设置': 'Not set',
     'SIM PIN 必须为 4–8 位数字': 'SIM PIN must be 4–8 digits',
     'SIM PIN 已保存，重启或重新初始化模组后生效': 'SIM PIN saved; takes effect after reboot or modem re-init',
+    '来电通知': 'Call notifications',
+    '哪张卡': 'Which SIM',
+    '来电时推送通知；只提醒，不会接听或挂断': 'Notify on incoming calls; notification only, never answers or hangs up',
+    '主叫号码命中该卡黑名单时不推送；通知文案以「来电：」开头，可通过推送通道自定义模板变量 {sender} / {message} 获取号码与整行文案。': 'Callers on that SIM\'s blacklist are not pushed; the text starts with "来电：" and custom push templates can use {sender} / {message} for the number and full line.',
+    '保存来电通知': 'Save call notifications',
+    '来电通知设置已保存': 'Call notification settings saved',
     '目标号码': 'Target number',
     '短信': 'SMS',
     '短信内容': 'Message',
@@ -3270,6 +3298,7 @@ jsQR 1.4.0 — https://github.com/cozmo/jsQR — Apache License 2.0
     $('devSim').addEventListener('change', function(){ loadDeviceFields(); loadFlightState(); });
     $('selfSim').addEventListener('change', loadSelfFields);
     $('blkSim').addEventListener('change', loadBlkFields);
+    $('callSim').addEventListener('change', loadCallFields);
     $('operMode').addEventListener('change', syncOperatorForm);
     $('netMode').addEventListener('change', syncNetForm);
     $('mailEnable').addEventListener('change', syncMailForm);

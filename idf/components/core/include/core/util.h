@@ -31,3 +31,6 @@ int64_t util_utc_ms(void);
 
 int util_hex_val(char c);
 bool util_is_hex_string(const char *s);
+
+/** 严格校验 UTF-8（拒绝非法字节、过长编码、代理项与超出 U+10FFFF 的码点）。 */
+bool util_is_valid_utf8(const char *s);

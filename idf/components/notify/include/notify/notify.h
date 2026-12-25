@@ -19,6 +19,13 @@ void notify_init(void);
 void notify_sms(int slot, const char *sender, const char *message, const char *timestamp);
 
 /**
+ * 推送一条来电通知（P8，邮件 + 所有已启用通道）。
+ * 文案固定以「来电：」开头并带卡标签；只通知，不接听、不挂断。
+ * 复用短信/通知相同的通道模板、{sim_slot}/{sim_label} 与每卡 self_phone。
+ */
+void notify_call(int slot, const char *caller);
+
+/**
  * 仅发送邮件（管理员命令结果等）。
  * slot 为来源卡（-1=与卡无关）；双卡 profile 会在主题/正文前加 [卡N]，单卡不变。
  */

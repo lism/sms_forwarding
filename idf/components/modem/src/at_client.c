@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "core/log.h"
+#include "core/util.h"
 #include "modem/modem_log.h"
 #include "esp_check.h"
 #include "esp_timer.h"
@@ -49,6 +50,184 @@ static int64_t now_ms(void)
     return esp_timer_get_time() / 1000;
 }
 
+/* ---- 来电 URC 状态机（P8）----
+ *
+ * ML307A 真机实测：来电时上报
+ *   RING
+ *   +CLCC: 1,1,4,0,0,"13800138000",129,"",0,0
+ *   NO CARRIER
+ * +CLCC 字段按 3GPP TS 27.007：call_id,dir,stat,mode,mpty,"number",type,"alpha",priority,privacy。
+ * 只认 MT 来电振铃（dir=1 被叫、stat=4 incoming）且号码非空；同一振铃周期同一号码只回调一次。
+ * NO CARRIER 结束周期；若丢失，90 秒安全超时或收到非 4 状态的 +CLCC 自动解除，避免永久吞掉后续来电。
+ * 绝不在这里发任何 AT（不接听、不挂断），只把号码交给上层。
+ */
+#define AT_CALL_RING_TIMEOUT_MS 90000
+
+/* 取下一个逗号分隔字段；带引号的字段去掉两端引号（不处理引号内逗号，号码/状态字段不需要）。 */
+static bool clcc_next_field(const char **pp, char *out, size_t cap)
+{
+    const char *p = *pp;
+    if (!p || cap == 0) {
+        return false;
+    }
+    while (*p == ' ') p++;
+    size_t n = 0;
+    if (*p == '"') {
+        p++;
+        while (*p && *p != '"') {
+            if (n + 1 < cap) out[n++] = *p;
+            p++;
+        }
+        if (*p == '"') p++;
+        while (*p && *p != ',') p++;
+    } else {
+        while (*p && *p != ',') {
+            if (n + 1 < cap) out[n++] = *p;
+            p++;
+        }
+        while (n > 0 && out[n - 1] == ' ') n--;
+    }
+    out[n] = '\0';
+    if (*p == ',') p++;
+    *pp = p;
+    return true;
+}
+
+static bool clcc_parse(const char *line, int *dir, int *stat, char *number, size_t cap)
+{
+    const char *p = strchr(line, ':');
+    if (!p) {
+        return false;
+    }
+    p++;
+    char field[AT_CALL_NUMBER_MAX + 1];
+    if (!clcc_next_field(&p, field, sizeof(field))) return false; /* call_id */
+    if (!clcc_next_field(&p, field, sizeof(field))) return false;
+    *dir = atoi(field);
+    if (!clcc_next_field(&p, field, sizeof(field))) return false;
+    *stat = atoi(field);
+    if (!clcc_next_field(&p, field, sizeof(field))) return false; /* mode */
+    if (!clcc_next_field(&p, field, sizeof(field))) return false; /* mpty */
+    if (!clcc_next_field(&p, number, cap)) return false;
+    return true;
+}
+
+static void call_state_clear(at_client_t *at)
+{
+    at->call_ringing = false;
+    at->call_notified = false;
+    at->call_number[0] = '\0';
+    at->call_cycle_ms = 0;
+}
+
+static bool call_state_expired(const at_client_t *at, int64_t now)
+{
+    return at->call_ringing && at->call_cycle_ms > 0 &&
+           now - at->call_cycle_ms >= AT_CALL_RING_TIMEOUT_MS;
+}
+
+static void call_expire_locked(at_client_t *at, int64_t now)
+{
+    if (!call_state_expired(at, now)) {
+        return;
+    }
+    call_state_clear(at);
+    MODEM_LOG_LINE(at->port->slot, "来电振铃状态超时（%d 秒未收到 NO CARRIER），已自动解除",
+                   AT_CALL_RING_TIMEOUT_MS / 1000);
+}
+
+/** 空闲期由 at_reader 检查超时：仅在确实处于振铃周期时短暂取 URC 锁。 */
+static void call_check_timeout(at_client_t *at)
+{
+    if (!at->call_ringing) {
+        return;
+    }
+    if (!at->urc_lock) {
+        call_expire_locked(at, now_ms());
+        return;
+    }
+    if (xSemaphoreTake(at->urc_lock, pdMS_TO_TICKS(50)) != pdTRUE) {
+        return;
+    }
+    call_expire_locked(at, now_ms());
+    xSemaphoreGive(at->urc_lock);
+}
+
+/** 在 URC 锁内处理一行来电相关 URC；不阻塞、不发起 AT。 */
+static void call_process_line(at_client_t *at, const char *line)
+{
+    if (!line || !line[0]) {
+        return;
+    }
+    int64_t now = now_ms();
+    call_expire_locked(at, now);
+
+    if (strcmp(line, "RING") == 0) {
+        if (!at->call_ringing) {
+            call_state_clear(at);
+            at->call_ringing = true;
+            at->call_cycle_ms = now;
+            MODEM_LOG_LINE(at->port->slot, "检测到 RING（来电振铃，等待号码）");
+        }
+        return;
+    }
+
+    if (util_starts_with(line, "NO CARRIER")) {
+        if (at->call_ringing) {
+            call_state_clear(at);
+            MODEM_LOG_LINE(at->port->slot, "来电结束（NO CARRIER）");
+        }
+        return;
+    }
+
+    if (!util_starts_with(line, "+CLCC:")) {
+        return;
+    }
+
+    int dir = -1, stat = -1;
+    char number[AT_CALL_NUMBER_MAX + 1];
+    if (!clcc_parse(line, &dir, &stat, number, sizeof(number))) {
+        return;
+    }
+    if (stat != 4) {
+        /* NO CARRIER 丢失时的兜底：收到非来电振铃状态就解除去重状态 */
+        if (at->call_ringing) {
+            call_state_clear(at);
+            MODEM_LOG_LINE(at->port->slot, "来电状态结束（+CLCC dir=%d stat=%d）", dir, stat);
+        }
+        return;
+    }
+    if (dir != 1) {
+        return; /* 只处理被叫（MT）来电 */
+    }
+    if (number[0] == '\0') {
+        if (!at->call_ringing) {
+            call_state_clear(at);
+            at->call_ringing = true;
+            at->call_cycle_ms = now;
+            MODEM_LOG_LINE(at->port->slot, "收到 +CLCC 来电振铃但号码为空，等待号码");
+        }
+        return;
+    }
+    if (at->call_notified && strcmp(at->call_number, number) == 0) {
+        return; /* 同一振铃周期同一号码：已回调过，不重复推送 */
+    }
+    bool first_number = at->call_number[0] == '\0';
+    if (!at->call_ringing) {
+        call_state_clear(at);
+        at->call_ringing = true;
+    }
+    snprintf(at->call_number, sizeof(at->call_number), "%s", number);
+    at->call_notified = true;
+    if (first_number) {
+        at->call_cycle_ms = now; /* 安全超时从第一次看到号码算起 */
+    }
+    MODEM_LOG_LINE(at->port->slot, "来电：%s", at->call_number);
+    if (at->call_cb) {
+        at->call_cb(at->call_user, at->port->slot, at->call_number);
+    }
+}
+
 /**
  * 事务期间读到的非应答行不直接回调，而是排队交给 at_reader 统一解析。
  * 这样 URC 状态机永远只在一个任务里运行，不会因为事务上下文而错位或丢短信。
@@ -62,7 +241,7 @@ static int64_t now_ms(void)
  */
 static void urc_dispatch(at_client_t *at, const char *line)
 {
-    if (!at->urc_cb) {
+    if (!at->urc_cb && !at->call_cb) {
         return;
     }
     bool locked = false;
@@ -72,7 +251,10 @@ static void urc_dispatch(at_client_t *at, const char *line)
         }
         locked = true;
     }
-    at->urc_cb(at->urc_user, line);
+    if (at->urc_cb) {
+        at->urc_cb(at->urc_user, line);
+    }
+    call_process_line(at, line);
     if (locked) {
         xSemaphoreGive(at->urc_lock);
     }
@@ -91,7 +273,8 @@ static void urc_defer(at_client_t *at, const char *line)
          * 每条都打日志会刷屏，只打第 1 次与每 100 次（F4）。 */
         uint32_t n = __atomic_add_fetch(&at->urc_fallback_count, 1, __ATOMIC_SEQ_CST);
         if (n == 1 || n % 100 == 0) {
-            log_line("URC 队列满，改为同步处理（第 %u 次；深度 %d）", (unsigned)n, AT_URC_QUEUE_DEPTH);
+            MODEM_LOG_LINE(at->port->slot, "URC 队列满，改为同步处理（第 %u 次；深度 %d）",
+                           (unsigned)n, AT_URC_QUEUE_DEPTH);
         }
         urc_dispatch(at, line);
     }
@@ -112,7 +295,7 @@ static void drop_partial_line(at_client_t *at)
     at->line_len = 0;
     uint32_t n = __atomic_add_fetch(&at->partial_drop_count, 1, __ATOMIC_SEQ_CST);
     if (n == 1 || n % 100 == 0) {
-        log_line("事务开始前丢弃未收完的 URC 半行（第 %u 次）", (unsigned)n);
+        MODEM_LOG_LINE(at->port->slot, "事务开始前丢弃未收完的 URC 半行（第 %u 次）", (unsigned)n);
     }
 }
 
@@ -207,6 +390,8 @@ static void at_reader_task(void *arg)
         while (xQueueReceive(at->urc_queue, &item, 0) == pdTRUE) {
             urc_dispatch(at, item.line);
         }
+        /* 来电振铃安全超时：NO CARRIER 丢失时 90 秒后自动解除去重状态 */
+        call_check_timeout(at);
         /* 队列已排空且不持有 AT 锁：补发 +CMT 确认（及注册的空闲回调） */
         cnma_flush(at);
         if (at->idle_cb) {
@@ -267,6 +452,34 @@ void at_set_urc_handler(at_client_t *at, at_urc_cb_t cb, void *user)
     }
     at->urc_cb = cb;
     at->urc_user = user;
+}
+
+void at_set_call_handler(at_client_t *at, at_call_cb_t cb, void *user)
+{
+    if (!at) {
+        return;
+    }
+    at->call_cb = cb;
+    at->call_user = user;
+}
+
+void at_call_state_reset(at_client_t *at)
+{
+    if (!at) {
+        return;
+    }
+    if (!at->urc_lock) {
+        call_state_clear(at);
+        return;
+    }
+    if (xSemaphoreTake(at->urc_lock, pdMS_TO_TICKS(100)) != pdTRUE) {
+        return;
+    }
+    if (at->call_ringing) {
+        MODEM_LOG_LINE(at->port->slot, "模组重新初始化，清除未结束的来电状态");
+    }
+    call_state_clear(at);
+    xSemaphoreGive(at->urc_lock);
 }
 
 void at_set_idle_handler(at_client_t *at, at_idle_cb_t cb, void *user)

@@ -17,9 +17,11 @@
 #include "sdkconfig.h"
 
 #define FWD_QUEUE_DEPTH 4
+#define FWD_CALL_QUEUE_DEPTH 2
 #define FWD_TEXT_MAX 1600
 #define FWD_SENDER_MAX 40
 #define FWD_TIME_MAX 32
+#define FWD_CALL_NUMBER_MAX 33 /* 32 字节号码 + 结束符（与 AT_CALL_NUMBER_MAX 对齐） */
 
 typedef struct {
     uint8_t slot; /* 来源卡（P1b 起通知/推送按卡区分） */
@@ -28,7 +30,14 @@ typedef struct {
     char text[FWD_TEXT_MAX];
 } sms_event_t;
 
+/* P8 来电事件：很小，直接按值入队（队列深度 2，约 80 字节堆），不阻塞 URC 回调 */
+typedef struct {
+    uint8_t slot;
+    char number[FWD_CALL_NUMBER_MAX];
+} call_event_t;
+
 static QueueHandle_t s_queue;
+static QueueHandle_t s_call_queue;
 
 static void handle_admin_command(int slot, const char *sender, const char *text)
 {
@@ -143,12 +152,34 @@ static void handle_admin_command(int slot, const char *sender, const char *text)
     log_line("未知命令: %s", cmd);
 }
 
+static void handle_call_event(const call_event_t *cev)
+{
+    log_line("=== 处理来电（卡%d）===", cev->slot + 1);
+    log_line("主叫号码: %s", cev->number);
+    if (!config_call_notify_enabled(cev->slot)) {
+        log_line("卡%d 来电通知已关闭，忽略", cev->slot + 1);
+        return;
+    }
+    /* 与短信共用现有黑名单匹配（含 +86 前缀规则）；命中只记日志不推送 */
+    if (config_sender_blocked(cev->slot, cev->number)) {
+        log_line("主叫号码在卡%d 黑名单中，忽略来电通知", cev->slot + 1);
+        return;
+    }
+    notify_call(cev->slot, cev->number);
+}
+
 static void forwarder_task(void *arg)
 {
     (void)arg;
     while (1) {
+        /* 来电事件优先处理；100ms 轮询间隔换来不额外建任务/不增大栈 */
+        call_event_t cev;
+        if (s_call_queue && xQueueReceive(s_call_queue, &cev, 0) == pdTRUE) {
+            handle_call_event(&cev);
+            continue;
+        }
         sms_event_t *ev = NULL;
-        if (xQueueReceive(s_queue, &ev, portMAX_DELAY) != pdTRUE || !ev) {
+        if (xQueueReceive(s_queue, &ev, pdMS_TO_TICKS(100)) != pdTRUE || !ev) {
             continue;
         }
         log_line("=== 处理短信 ===");
@@ -214,6 +245,23 @@ static void on_sms_complete(int slot, const char *sender, const char *text,
     }
 }
 
+/**
+ * modem 来电回调（在 URC 分发上下文执行）：只做一次非阻塞入队，绝不阻塞 reader。
+ * 队列满时丢弃并记日志（来电通知属尽力而为，不影响短信转发）。
+ */
+static void on_call_event(int slot, const char *caller)
+{
+    if (!s_call_queue || !caller || !caller[0]) {
+        return;
+    }
+    call_event_t cev = {0};
+    cev.slot = (uint8_t)slot;
+    snprintf(cev.number, sizeof(cev.number), "%s", caller);
+    if (xQueueSend(s_call_queue, &cev, 0) != pdTRUE) {
+        log_line("来电事件队列已满，丢弃本次来电通知");
+    }
+}
+
 void forwarder_init(void)
 {
     s_queue = xQueueCreate(FWD_QUEUE_DEPTH, sizeof(sms_event_t *));
@@ -221,6 +269,11 @@ void forwarder_init(void)
         log_line("转发队列创建失败");
         return;
     }
+    s_call_queue = xQueueCreate(FWD_CALL_QUEUE_DEPTH, sizeof(call_event_t));
+    if (!s_call_queue) {
+        log_line("来电事件队列创建失败（来电通知不可用）");
+    }
+    modem_set_call_handler(on_call_event);
     xTaskCreate(forwarder_task, "forwarder", 6144, NULL, 3, NULL);
     sms_assembler_init(on_sms_complete);
     log_line("短信转发策略已就绪");

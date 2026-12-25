@@ -172,3 +172,45 @@ bool util_is_hex_string(const char *s)
     }
     return true;
 }
+
+bool util_is_valid_utf8(const char *s)
+{
+    if (!s) {
+        return false;
+    }
+    const unsigned char *p = (const unsigned char *)s;
+    while (*p) {
+        unsigned char c = *p++;
+        if (c < 0x80) {
+            continue;
+        }
+        int extra;
+        uint32_t cp;
+        if (c >= 0xC2 && c <= 0xDF) {
+            extra = 1;
+            cp = c & 0x1F;
+        } else if (c >= 0xE0 && c <= 0xEF) {
+            extra = 2;
+            cp = c & 0x0F;
+        } else if (c >= 0xF0 && c <= 0xF4) {
+            extra = 3;
+            cp = c & 0x07;
+        } else {
+            return false;
+        }
+        for (int i = 0; i < extra; i++) {
+            if ((*p & 0xC0) != 0x80) {
+                return false;
+            }
+            cp = (cp << 6) | (*p & 0x3F);
+            p++;
+        }
+        if (extra == 2 && (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF))) {
+            return false;
+        }
+        if (extra == 3 && (cp < 0x10000 || cp > 0x10FFFF)) {
+            return false;
+        }
+    }
+    return true;
+}

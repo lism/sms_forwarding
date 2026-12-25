@@ -56,6 +56,21 @@ typedef struct {
 
 /* 实例数由板级 profile 决定：MODEM_SLOT_MAX 在 modem.h（单卡 1 / 双卡 2）。 */
 static modem_ctx_t s_ctx[MODEM_SLOT_MAX];
+static modem_call_cb_t s_call_cb; /* P8 来电通知：forwarder 在 modem_start 前注册 */
+
+void modem_set_call_handler(modem_call_cb_t cb)
+{
+    s_call_cb = cb;
+}
+
+/** at_client 来电回调 → modem 层上抛（仅转发，不阻塞、不发 AT）。 */
+static void on_at_call(void *user, int slot, const char *caller)
+{
+    (void)user;
+    if (s_call_cb) {
+        s_call_cb(slot, caller);
+    }
+}
 
 modem_ctx_t *modem_ctx_get(int slot)
 {
@@ -848,6 +863,7 @@ static void do_init(modem_ctx_t *ctx, bool power_cycle)
     ctx->ready = false;
     ctx->init_done = false;
     ctx->expect_pdu = false;
+    at_call_state_reset(&ctx->at);
     sms_assembler_reset(ctx->port->slot);
 
     if (power_cycle) {
@@ -918,7 +934,16 @@ static void do_init(modem_ctx_t *ctx, bool power_cycle)
         }
     }
 
-    apply_sms_config(ctx);
+    /* N4：初始化阶段下发成功时清零连续失败计数/降频计数，否则末尾的
+     * modem_sms_config_check() 会被旧计数带去降频分支，dirty 记账延后约 10 分钟。 */
+    if (apply_sms_config(ctx)) {
+        if (ctx->sms_cfg_fail_count > 0) {
+            MODEM_LOG_LINE(ctx->port->slot, "初始化时短信直报配置下发成功，清零连续失败计数（原 %d）",
+                           ctx->sms_cfg_fail_count);
+        }
+        ctx->sms_cfg_fail_count = 0;
+        ctx->sms_cfg_backoff_tick = 0;
+    }
 
     /* 本机号码：用户未配置时尝试自动读取，失败就保持为空 */
     detect_self_phone(ctx);
@@ -1231,6 +1256,7 @@ static esp_err_t modem_slot_start(int slot, const modem_port_t *port)
     modem_hw_init(port);
     ESP_RETURN_ON_ERROR(at_client_init(&ctx->at, port), "modem", "AT 通道初始化失败");
     at_set_urc_handler(&ctx->at, handle_urc, ctx);
+    at_set_call_handler(&ctx->at, on_at_call, ctx);
 
     ctx->jobs = xQueueCreate(MODEM_QUEUE_DEPTH, sizeof(modem_job_t *));
     if (!ctx->jobs) {

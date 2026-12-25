@@ -59,11 +59,16 @@ HTTP 服务本身不受影响，页面还能正常打开和刷新。
 | `netIp` / `netMask` / `netGw` | 固定 IP 的地址 / 子网掩码 / 默认网关（仅 `netMode=1` 时校验并保存） |
 | `netDns` | DNS，可留空（留空时用网关）。固定 IP 下 DHCP 不再下发 DNS，所以会显式设置 |
 | `pushNen` / `pushNtype` / `pushNname` / `pushNurl` / `pushNkey1` / `pushNkey2` / `pushNbody` | 第 N 个推送通道（N=0..49，实际数量由 `pushCount` 决定） |
+| `s1call` / `s2call` | 每卡来电通知开关：`1`/`on` 开、`0`/`off` 关（默认开启；NVS 键同名） |
+| `s1label` / `s2label` | 每卡显示名（≤23 字节）；必须是合法 UTF-8，非法字节序列（如 GBK）直接拒绝 |
+| `label` | 旧顶层键，等同 slot0 显示名；同样校验 UTF-8 与长度 |
 
 返回 3 秒后跳回首页的提示页。手动选网若 PLMN 非 5~6 位数字、或网络类型非法，
 接口直接返回 JSON 错误且不落盘。APN 同理：只允许字母、数字和 `.` `-` `_`（≤63），
 用户名/密码为 ≤16 字符的 ASCII 且不能含引号或反斜杠。保存选网 / APN 配置后需重启设备，
 在模组初始化时通过 `AT+COPS` / `AT+CGDCONT`（有认证时再 `AT+CGAUTH`）生效。
+显示名（`s1label`/`s2label`/`label`）非法 UTF-8 或过长时返回 `{"success":false,"message":"..."}`
+且不落盘；换行等控制字符不做额外限制，但建议只填普通可见字符。
 
 ### GET /status
 
@@ -79,7 +84,8 @@ HTTP 服务本身不受影响，页面还能正常打开和刷新。
 `modem_ready` 已是「初始化完成 + 当前注册正常」，掉线自愈期间为 `false`；双卡时表示**任意一张卡**就绪，
 旧的 `net_*` / `self_phone` / `model` 字段语义固定为 slot0（卡1）。
 另含 `sims` 数组（单卡时长度 1）：`slot`（0/1）、`sim`（1/2）、`label`（可空，前端回退「卡N」）、
-`present`（初始化流程是否结束）、`ready`、`stat` / `csq` / `sim_ready`、`model`、`self_phone`。
+`present`（初始化流程是否结束）、`ready`、`stat` / `csq` / `sim_ready`、`model`、`self_phone`、
+`call_notify`（该卡来电通知开关，默认 `true`）。
 
 ### GET /health
 
@@ -112,7 +118,8 @@ HTTP 服务本身不受影响，页面还能正常打开和刷新。
 
 顶层选网/APN/本机号/黑名单字段仍表示 slot0；每卡配置另以 `modems` 数组返回：
 `slot`、`label`、`self_phone`、`operator_mode` / `operator_act` / `operator_code`、`apn` / `apn_user`、
-`apn_set`（是否填过 APN）、`blacklist` / `blacklist_set`。`apn_pass` 不回显；双卡保存时 APN 密码留空
+`apn_set`（是否填过 APN）、`blacklist` / `blacklist_set`、`call_notify`（来电通知开关，默认 `true`）。
+`apn_pass` 不回显；双卡保存时 APN 密码留空
 不提交（保持原值），单卡沿用旧顶层 `apn_pass` 字段（页面会预填）。
 
 通道对象字段固定为 `enabled` / `type` / `name` / `url` / `key1` / `key2` / **`custom_body`**：
@@ -143,6 +150,20 @@ HTTP 服务本身不受影响，页面还能正常打开和刷新。
 加 `?json=1` 时返回 JSON（`{"success":..,"message":..}`），否则返回 HTML 结果页。
 
 返回 HTML 结果页（3 秒后跳回 `/sms`）。单条上限 70 个汉字 / 160 个英文字符。
+
+### 来电通知（P8）
+
+模组上报 `RING` / `+CLCC: <id>,1,4,...,"<主叫号码>",...` / `NO CARRIER` 时，固件只在
+`dir=1`（被叫）且 `stat=4`（incoming）且号码非空时记一次来电；同一振铃周期同一号码只推送
+一次（`NO CARRIER`、非 4 状态 `+CLCC` 或 90 秒超时解除去重）。**只通知，绝不发送 `ATA`/`ATH`**。
+推送走现有邮件 + 推送通道，受每卡 `call_notify` 开关和该卡黑名单约束；默认文案：
+
+```text
+[联通卡] 来电：13800138000（仅通知，不接听）
+```
+
+自定义推送模板仍用 `{sender}`（主叫号码）、`{message}`（带标签的整行文案）、`{timestamp}`、
+`{self_phone}`、`{sim_slot}`、`{sim_label}`。
 
 ### GET /query?type=…
 
