@@ -1,5 +1,20 @@
 menu "短信转发器配置"
 
+    config SMSF_BOARD_DUAL_ML307A
+        bool "双卡板 profile（2 × ML307A）"
+        default n
+        help
+            选择板级端口表：n = 上游单卡板（UART1 / TX3 / RX4 / EN5，默认）；
+            y = 双卡板（SIM1 走 UART0/GPIO6/7/EN10，SIM2 走 UART1/GPIO3/4/EN5）。
+
+            双卡 profile（EXPERIMENTAL）会创建两套 UART/at_client/worker/netmon 并行初始化；
+            硬件未验证前请保持 n。注意：当前 Web/调度/eSIM 仍以卡 1（slot0）为主。
+
+            切换 profile 前必须删除或换用 idf/sdkconfig，否则新的 defaults 不会生效。
+            构建双卡固件（务必带 -DSDKCONFIG，避免复用单卡 sdkconfig）：
+              idf.py -C idf -B build-dual -DSDKCONFIG=sdkconfig.dual \
+                "-DSDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.defaults.dual" build
+
     config WIFI_SSID
         string "WiFi SSID"
         default ""

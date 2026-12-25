@@ -8,7 +8,7 @@ ESP32-C3 的 RAM 和算力都扛不住。仓库里的 `tools/esim_bridge.py` 把
 ## 0. 前提
 
 - 设备已联网，网页能打开「eSIM 管理」，能读到 EID 和配置列表。
-- 卡是 eUICC（9eSIM、5ber、ESTK 等）；普通 SIM 会提示「打不开 eUICC 的逻辑通道」。
+- 卡是 eUICC（9eSIM、5ber、ESTK 等）；普通 SIM 会提示「该卡不是 eUICC（普通 SIM），无法管理 eSIM」。
 - 电脑和设备（例如 192.168.1.202）在同一网络。默认账号 `admin / admin123`。
 
 ## 1. 准备 lpac（电脑端）
@@ -32,7 +32,15 @@ python tools/esim_bridge.py --host 192.168.1.202 -- "C:\lpac\lpac.exe" chip info
 看到 `"eidValue":"…"` 和 `返回码 0` 就说明通道正常。这一步只读，不会改动卡里的任何东西。
 
 参数：`--host` 设备地址、`--port` 默认 80、`--user/--password` 默认 admin/admin123、
-`--timeout` 单条 APDU 的 HTTP 超时（秒）。
+`--timeout` 单条 APDU 的 HTTP 超时（秒）、`--sim` 操作哪张卡（1=卡1 默认，2=卡2）。
+
+双卡设备操作卡 2（真实 eUICC）时，所有 lpac 命令都加 `--sim 2`：
+
+```bash
+python tools/esim_bridge.py --host 192.168.1.202 --sim 2 -- "C:\lpac\lpac.exe" chip info
+```
+
+网页「eSIM 管理」页顶部也会显示卡1/卡2 选择；页面「生成导入命令」会按当前选中的卡自动带上 `--sim`。
 
 ## 3. 在网页上取激活码
 
@@ -65,21 +73,21 @@ python tools/esim_bridge.py --host 192.168.1.202 -- "C:\lpac\lpac.exe" \
 
 ## 5. 切换
 
-网页上点「切换」，或：
+网页上点「切换」，或（双卡加 `--sim 2`）：
 
 ```bash
-python tools/esim_bridge.py --host 192.168.1.202 -- "C:\lpac\lpac.exe" profile enable <ICCID>
+python tools/esim_bridge.py --host 192.168.1.202 --sim 2 -- "C:\lpac\lpac.exe" profile enable <ICCID>
 ```
 
-切换成功后固件会在 2 秒后软重启模组（`AT+CFUN=1,1`）重新注册。
-网页会自动轮询，约 20 秒后恢复。
+切换成功后固件会在 2 秒后只软重启目标槽位的模组（`AT+CFUN=1,1`）重新注册，另一张卡不受影响。
+网页会轮询 `/status.sims[]` 中目标卡的 `ready`，约 20 秒后恢复。
 
 ## 6. 删除
 
 网页上点「删除」，按提示把 ICCID 原样输入一遍确认；或者：
 
 ```bash
-python tools/esim_bridge.py --host 192.168.1.202 -- "C:\lpac\lpac.exe" profile delete <ICCID>
+python tools/esim_bridge.py --host 192.168.1.202 --sim 2 -- "C:\lpac\lpac.exe" profile delete <ICCID>
 ```
 
 规则：

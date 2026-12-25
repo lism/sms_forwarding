@@ -15,6 +15,7 @@
 
 typedef struct {
     bool used;
+    uint8_t slot;       /* 来源卡（P1b 起分组键的一部分） */
     int ref;
     int total;          /* 实际参与拼接的段数（已按缓冲上限裁剪） */
     int total_reported; /* 网络上报的原始段数，作为分组合并的判据 */
@@ -39,6 +40,7 @@ static int64_t now_ms(void)
 static void group_clear(concat_group_t *g)
 {
     g->used = false;
+    g->slot = 0;
     g->ref = 0;
     g->total = 0;
     g->total_reported = 0;
@@ -52,13 +54,16 @@ static void group_clear(concat_group_t *g)
     }
 }
 
-static void deliver(concat_group_t *g)
+/**
+ * 把组内分段拼成一条文本（含缺失段占位）。失败返回 NULL 并记日志。
+ * 调用方必须持有 s_mutex；结果在堆上（最大约 6KB，esp_timer 任务栈放不下）。
+ */
+static char *group_merge(concat_group_t *g)
 {
-    /* 合并结果最大约 6KB，放堆上：这个函数可能运行在栈很小的 esp_timer 任务里 */
     char *merged = calloc(1, SMS_CONCAT_MAX_PARTS * PART_TEXT_MAX);
     if (!merged) {
         log_line("内存不足，无法合并长短信");
-        return;
+        return NULL;
     }
     size_t merged_cap = SMS_CONCAT_MAX_PARTS * PART_TEXT_MAX;
     size_t used = 0;
@@ -80,36 +85,63 @@ static void deliver(concat_group_t *g)
             }
         }
     }
+    return merged;
+}
+
+/** 回调必须在锁外执行（F5）：forwarder 队列满时 xQueueSend 可能阻塞 1 s。 */
+static void group_emit(uint8_t slot, const char *sender, const char *text,
+                       const char *timestamp)
+{
     if (s_cb) {
-        s_cb(g->sender, merged, g->timestamp);
+        s_cb(slot, sender, text, timestamp);
     }
-    free(merged);
 }
 
 static void assembler_tick(void *arg)
 {
     (void)arg;
-    if (xSemaphoreTake(s_mutex, 0) != pdTRUE) {
-        return;
-    }
-    int64_t now = now_ms();
-    for (int i = 0; i < SMS_CONCAT_MAX_GROUPS; i++) {
-        concat_group_t *g = &s_groups[i];
-        if (g->used && now - g->last_ms >= SMS_CONCAT_TIMEOUT_MS) {
-            if (g->received == 0) {
-                /* 一段都没收进槽位：多半是分段号全部越界，或与别的消息撞了参考号。
-                 * 这种空组别再吐一条「[缺失分段1][缺失分段2]…」，纯噪音。 */
-                log_line("长短信组为空（ref=%d，应为 %d 段），丢弃不转发", g->ref,
-                         g->total_reported);
-            } else {
-                log_line("长短信超时，强制转发不完整消息（ref=%d %d/%d）", g->ref,
-                         g->received, g->total);
-                deliver(g);
+    /* 逐个处理超时组：锁内只做“摘除 + 拼接”，释放锁后再回调（F5）。
+     * 这样另一张卡的 reader 不会被本卡慢回调堵在 s_mutex 上。 */
+    while (s_mutex) {
+        if (xSemaphoreTake(s_mutex, 0) != pdTRUE) {
+            return;
+        }
+        int64_t now = now_ms();
+        concat_group_t *g = NULL;
+        for (int i = 0; i < SMS_CONCAT_MAX_GROUPS; i++) {
+            if (s_groups[i].used && now - s_groups[i].last_ms >= SMS_CONCAT_TIMEOUT_MS) {
+                g = &s_groups[i];
+                break;
             }
+        }
+        if (!g) {
+            xSemaphoreGive(s_mutex);
+            return;
+        }
+        if (g->received == 0) {
+            /* 一段都没收进槽位：多半是分段号全部越界，或与别的消息撞了参考号。
+             * 这种空组别再吐一条「[缺失分段1][缺失分段2]…」，纯噪音。 */
+            log_line("长短信组为空（ref=%d，应为 %d 段），丢弃不转发", g->ref,
+                     g->total_reported);
             group_clear(g);
+            xSemaphoreGive(s_mutex);
+            continue;
+        }
+        log_line("长短信超时，强制转发不完整消息（ref=%d %d/%d）", g->ref,
+                 g->received, g->total);
+        uint8_t slot = g->slot;
+        char sender[PDU_SENDER_MAX];
+        char timestamp[PDU_TIME_MAX];
+        snprintf(sender, sizeof(sender), "%s", g->sender);
+        snprintf(timestamp, sizeof(timestamp), "%s", g->timestamp);
+        char *merged = group_merge(g);
+        group_clear(g);
+        xSemaphoreGive(s_mutex);
+        if (merged) {
+            group_emit(slot, sender, merged, timestamp);
+            free(merged);
         }
     }
-    xSemaphoreGive(s_mutex);
 }
 
 void sms_assembler_init(sms_complete_cb_t cb)
@@ -125,56 +157,95 @@ void sms_assembler_init(sms_complete_cb_t cb)
     esp_timer_start_periodic(s_timer, 1000 * 1000);
 }
 
-void sms_assembler_reset(void)
+void sms_assembler_reset(int slot)
 {
+    if (slot < 0) {
+        log_line("长短信 reset 的 slot 非法（%d），忽略", slot);
+        return;
+    }
+    /* 双卡 profile 下两个 modem worker 可能同时重新初始化，必须和 timer/feed
+     * 一样走互斥；init 之前（s_mutex 还没创建）只有主任务在跑，直接清即可。 */
+    if (s_mutex) {
+        if (xSemaphoreTake(s_mutex, portMAX_DELAY) != pdTRUE) {
+            return;
+        }
+    }
     for (int i = 0; i < SMS_CONCAT_MAX_GROUPS; i++) {
-        group_clear(&s_groups[i]);
+        if (s_groups[i].used && s_groups[i].slot == (uint8_t)slot) {
+            group_clear(&s_groups[i]);
+        }
+    }
+    if (s_mutex) {
+        xSemaphoreGive(s_mutex);
     }
 }
 
-static concat_group_t *group_for(int ref, const char *sender, int total_reported)
+static concat_group_t *group_for(uint8_t slot, int ref, const char *sender, int total_reported)
 {
     for (int i = 0; i < SMS_CONCAT_MAX_GROUPS; i++) {
         concat_group_t *g = &s_groups[i];
-        /* 与原实现一致：只按 (参考号, 发送者) 归组。把上报段数也放进 key 会在
-         * 个别网关同一条消息跨段 total 不一致时把一段拆到另一个组，反而丢字。 */
-        if (g->used && g->ref == ref && strcmp(g->sender, sender) == 0) {
+        /* 按 (slot, 参考号, 发送者) 归组。slot 是 P1b 的双卡隔离维度；
+         * 上报段数仍不进 key——个别网关同一条消息跨段 total 不一致时
+         * 会把一段拆到另一个组，反而丢字。 */
+        if (g->used && g->slot == slot && g->ref == ref && strcmp(g->sender, sender) == 0) {
             return g;
         }
     }
-    concat_group_t *slot = NULL;
+    concat_group_t *chosen = NULL;
     for (int i = 0; i < SMS_CONCAT_MAX_GROUPS; i++) {
         if (!s_groups[i].used) {
-            slot = &s_groups[i];
+            chosen = &s_groups[i];
             break;
         }
     }
-    if (!slot) {
-        slot = &s_groups[0];
-        for (int i = 1; i < SMS_CONCAT_MAX_GROUPS; i++) {
-            if (s_groups[i].last_ms < slot->last_ms) {
-                slot = &s_groups[i];
+    if (!chosen) {
+        /* F5：优先淘汰本卡最老组；本卡没有可淘汰组时才动另一张卡的最老组并记日志，
+         * 避免一卡的长短信把另一卡正在拼的组挤掉。 */
+        concat_group_t *same_slot = NULL;
+        concat_group_t *any_slot = NULL;
+        for (int i = 0; i < SMS_CONCAT_MAX_GROUPS; i++) {
+            concat_group_t *g = &s_groups[i];
+            if (!g->used) {
+                continue;
+            }
+            if (g->slot == slot && (!same_slot || g->last_ms < same_slot->last_ms)) {
+                same_slot = g;
+            }
+            if (!any_slot || g->last_ms < any_slot->last_ms) {
+                any_slot = g;
             }
         }
-        log_line("长短信缓存已满，覆盖最老槽位（丢掉 ref=%d，已收 %d/%d）", slot->ref,
-                 slot->received, slot->total_reported);
+        chosen = same_slot ? same_slot : any_slot;
+        if (chosen->slot != slot) {
+            log_line("长短信缓存已满且本卡无可淘汰组，覆盖其它卡最老槽位（slot=%u，丢掉 ref=%d，已收 %d/%d）",
+                     chosen->slot, chosen->ref, chosen->received, chosen->total_reported);
+        } else {
+            log_line("长短信缓存已满，覆盖最老槽位（丢掉 ref=%d，已收 %d/%d）", chosen->ref,
+                     chosen->received, chosen->total_reported);
+        }
     }
-    group_clear(slot);
-    slot->used = true;
-    slot->ref = ref;
-    snprintf(slot->sender, sizeof(slot->sender), "%s", sender);
-    slot->total_reported = total_reported;
-    slot->total = total_reported > SMS_CONCAT_MAX_PARTS ? SMS_CONCAT_MAX_PARTS : total_reported;
-    slot->last_ms = now_ms();
+    group_clear(chosen);
+    chosen->used = true;
+    chosen->slot = slot;
+    chosen->ref = ref;
+    snprintf(chosen->sender, sizeof(chosen->sender), "%s", sender);
+    chosen->total_reported = total_reported;
+    chosen->total = total_reported > SMS_CONCAT_MAX_PARTS ? SMS_CONCAT_MAX_PARTS : total_reported;
+    chosen->last_ms = now_ms();
     if (total_reported > SMS_CONCAT_MAX_PARTS) {
         log_line("长短信上报 %d 段，超过缓冲上限 %d，第 %d 段起无法缓存", total_reported,
                  SMS_CONCAT_MAX_PARTS, SMS_CONCAT_MAX_PARTS + 1);
     }
-    return slot;
+    return chosen;
 }
 
-void sms_assembler_feed(const sms_deliver_t *msg)
+void sms_assembler_feed(int slot, const sms_deliver_t *msg)
 {
+    if (!msg || slot < 0) {
+        log_line("长短信组包参数非法（slot=%d），丢弃", slot);
+        return;
+    }
+    const uint8_t src = (uint8_t)slot;
     if (!msg->concat_total || msg->concat_total <= 1 || msg->concat_part <= 0) {
         if (msg->concat_total > 1 && msg->concat_part <= 0) {
             log_line("分段号非标准（part=%d，total=%d，ref=%d，发送方 %s）：疑似按 0 起编号，"
@@ -182,7 +253,7 @@ void sms_assembler_feed(const sms_deliver_t *msg)
                      msg->concat_total, msg->concat_ref, msg->sender);
         }
         if (s_cb) {
-            s_cb(msg->sender, msg->text, msg->timestamp);
+            s_cb(src, msg->sender, msg->text, msg->timestamp);
         }
         return;
     }
@@ -191,7 +262,7 @@ void sms_assembler_feed(const sms_deliver_t *msg)
         return;
     }
 
-    concat_group_t *g = group_for(msg->concat_ref, msg->sender, msg->concat_total);
+    concat_group_t *g = group_for(src, msg->concat_ref, msg->sender, msg->concat_total);
     if (!g->timestamp[0]) {
         snprintf(g->timestamp, sizeof(g->timestamp), "%s", msg->timestamp);
     }
@@ -238,8 +309,20 @@ void sms_assembler_feed(const sms_deliver_t *msg)
 
     if (g->received >= g->total) {
         log_line("长短信已收齐，开始合并转发");
-        deliver(g);
+        /* F5：锁内只摘除组，释放锁后再回调；回调里的 xQueueSend 不得持 s_mutex。 */
+        uint8_t gslot = g->slot;
+        char sender[PDU_SENDER_MAX];
+        char timestamp[PDU_TIME_MAX];
+        snprintf(sender, sizeof(sender), "%s", g->sender);
+        snprintf(timestamp, sizeof(timestamp), "%s", g->timestamp);
+        char *merged = group_merge(g);
         group_clear(g);
+        xSemaphoreGive(s_mutex);
+        if (merged) {
+            group_emit(gslot, sender, merged, timestamp);
+            free(merged);
+        }
+        return;
     }
 
     xSemaphoreGive(s_mutex);

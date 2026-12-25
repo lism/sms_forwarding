@@ -12,10 +12,17 @@
 #include <stddef.h>
 
 #include "core/sbuf.h"
+#include "sdkconfig.h"
 
+/* 日志环行数：单卡保持 200 行；双卡 profile 为给 TLS 腾运行期堆缩到 100 行
+ * （100 × 192 = 19.2KB，省 ~19.2KB 静态 DRAM）。单卡常量与日志容量不变。 */
+#if CONFIG_SMSF_BOARD_DUAL_ML307A
+#define LOG_RING_LINES 100
+#else
 #define LOG_RING_LINES 200
-/* 单行上限 192 字节：200 × 192 = 37.5 KB，比 256 省 12.5 KB 静态内存。
- * 日志页还是 200 行，只有超长的 AT 应答会被截断（本来也超过一屏宽度）。 */
+#endif
+/* 单行上限 192 字节：200 行时 37.5KB，比 256 省 12.5KB 静态内存。
+ * 日志页按 LOG_RING_LINES 输出，只有超长的 AT 应答会被截断（本来也超过一屏宽度）。 */
 #define LOG_LINE_MAX 192
 
 void log_init(void);

@@ -14,8 +14,11 @@
  * 通知策略：日常掉线→重连只写日志；只有连续 NETMON_ALERT_ROUNDS(5) 轮
  * （每轮含一次飞行模式重启 + 软/硬重启）都失败时才回调上层发一次通知
  * （含掉线起始时间），恢复后再发一条恢复通知。
+ *
+ * 所有状态在 modem_ctx_t 里（每个 slot 一份），每个 slot 各起一个 netmon 任务；
+ * 单卡 profile 只有 slot0，双卡 profile 为 netmon0/netmon1。
  */
-#include "modem/modem.h"
+#include "modem/modem_internal.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,6 +29,7 @@
 #include "core/config.h"
 #include "core/log.h"
 #include "core/util.h"
+#include "modem/modem_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -45,15 +49,10 @@
 #define NETMON_AIR_HOLD_MIN_MS 10000
 #define NETMON_AIR_HOLD_MAX_MS 300000
 
-static modem_net_cb_t s_cb;
-static volatile bool s_registered = true; /* 首次检测前不改变 modem_ready() 的判断 */
-static uint32_t s_air_hold_ms = NETMON_AIR_HOLD_MIN_MS; /* 当前飞行模式保持时长 */
-static modem_reg_t s_last = {.stat = -1, .csq = -1};
-
-static void emit(modem_net_event_t ev, const char *detail)
+static void emit(modem_ctx_t *ctx, modem_net_event_t ev, const char *detail)
 {
-    if (s_cb) {
-        s_cb(ev, detail);
+    if (ctx->net_cb) {
+        ctx->net_cb(ctx->port->slot, ev, detail);
     }
 }
 
@@ -113,47 +112,47 @@ static int parse_reg_stat(const char *resp, const char *prefix)
     return cnt == 1 ? fields[0] : -1;
 }
 
-static int query_reg(const char *cmd, const char *prefix)
+static int query_reg(modem_ctx_t *ctx, const char *cmd, const char *prefix)
 {
-    char *resp = modem_at(cmd, 4000);
+    char *resp = modem_at(ctx->port->slot, cmd, 4000);
     int stat = parse_reg_stat(resp, prefix);
     free(resp);
     return stat;
 }
 
-static bool at_ok(const char *cmd, uint32_t timeout_ms)
+static bool at_ok(modem_ctx_t *ctx, const char *cmd, uint32_t timeout_ms)
 {
-    char *resp = modem_at(cmd, timeout_ms);
+    char *resp = modem_at(ctx->port->slot, cmd, timeout_ms);
     bool ok = resp != NULL && strstr(resp, "OK") != NULL;
     free(resp);
     return ok;
 }
 
 /** 采集一次基站连接状态（4 条 AT，约 1~2 秒，不产生任何资费）。 */
-static void net_check(modem_reg_t *r)
+static void net_check(modem_ctx_t *ctx, modem_reg_t *r)
 {
     memset(r, 0, sizeof(*r));
     r->stat = -1;
     r->csq = -1;
 
-    char *resp = modem_at("AT", 4000);
+    char *resp = modem_at(ctx->port->slot, "AT", 4000);
     r->at_ok = resp != NULL;
     free(resp);
     if (!r->at_ok) {
-        s_last = *r;
+        ctx->last = *r;
         return;
     }
 
-    resp = modem_at("AT+CPIN?", 4000);
+    resp = modem_at(ctx->port->slot, "AT+CPIN?", 4000);
     r->sim_ready = resp && strstr(resp, "READY");
     free(resp);
 
-    int creg = query_reg("AT+CREG?", "+CREG:");
-    int cereg = query_reg("AT+CEREG?", "+CEREG:");
+    int creg = query_reg(ctx, "AT+CREG?", "+CREG:");
+    int cereg = query_reg(ctx, "AT+CEREG?", "+CEREG:");
     r->stat = cereg >= 0 ? cereg : creg;
     r->registered = creg == 1 || creg == 5 || cereg == 1 || cereg == 5;
 
-    resp = modem_at("AT+CSQ", 4000);
+    resp = modem_at(ctx->port->slot, "AT+CSQ", 4000);
     if (resp) {
         const char *p = strstr(resp, "+CSQ:");
         if (p) {
@@ -163,22 +162,22 @@ static void net_check(modem_reg_t *r)
     free(resp);
 
     /* 飞行模式是用户的明确选择（Web 开关），守护不能把它"修"回来 */
-    resp = modem_at("AT+CFUN?", 4000);
+    resp = modem_at(ctx->port->slot, "AT+CFUN?", 4000);
     if (resp) {
         const char *p = strstr(resp, "+CFUN:");
         r->flight = p && atoi(p + 6) == 4;
     }
     free(resp);
 
-    s_last = *r;
+    ctx->last = *r;
 }
 
-static bool wait_registered(uint32_t timeout_ms)
+static bool wait_registered(modem_ctx_t *ctx, uint32_t timeout_ms)
 {
     int64_t deadline = esp_timer_get_time() / 1000 + timeout_ms;
     while (esp_timer_get_time() / 1000 < deadline) {
         modem_reg_t r;
-        net_check(&r);
+        net_check(ctx, &r);
         if (r.registered) {
             return true;
         }
@@ -188,16 +187,16 @@ static bool wait_registered(uint32_t timeout_ms)
 }
 
 /** 飞行模式保持时长退避：每失败一次翻倍，到 5 分钟为止。 */
-static void air_hold_escalate(void)
+static void air_hold_escalate(modem_ctx_t *ctx)
 {
-    uint32_t next = s_air_hold_ms * 2;
-    s_air_hold_ms = next > NETMON_AIR_HOLD_MAX_MS ? NETMON_AIR_HOLD_MAX_MS : next;
+    uint32_t next = ctx->air_hold_ms * 2;
+    ctx->air_hold_ms = next > NETMON_AIR_HOLD_MAX_MS ? NETMON_AIR_HOLD_MAX_MS : next;
 }
 
 /** 注册恢复后回到最短保持时间，下次掉线仍从 10 秒起步。 */
-static void air_hold_reset(void)
+static void air_hold_reset(modem_ctx_t *ctx)
 {
-    s_air_hold_ms = NETMON_AIR_HOLD_MIN_MS;
+    ctx->air_hold_ms = NETMON_AIR_HOLD_MIN_MS;
 }
 
 /**
@@ -205,15 +204,15 @@ static void air_hold_reset(void)
  * 保持时长按 TCP 式退避递增：10s → 20s → 40s → … → 最多 300s，
  * 让模组有更长时间彻底脱离旧小区再重新附着。
  */
-static bool rf_cycle(void)
+static bool rf_cycle(modem_ctx_t *ctx)
 {
-    log_line("自愈 1/3：飞行模式保持 %u 秒后恢复射频并重新选网（上次失败会翻倍，最多 %u 秒）",
-             (unsigned)(s_air_hold_ms / 1000), (unsigned)(NETMON_AIR_HOLD_MAX_MS / 1000));
-    if (!at_ok("AT+CFUN=4", 8000)) {
+    MODEM_LOG_LINE(ctx->port->slot, "自愈 1/3：飞行模式保持 %u 秒后恢复射频并重新选网（上次失败会翻倍，最多 %u 秒）",
+             (unsigned)(ctx->air_hold_ms / 1000), (unsigned)(NETMON_AIR_HOLD_MAX_MS / 1000));
+    if (!at_ok(ctx, "AT+CFUN=4", 8000)) {
         return false;
     }
-    vTaskDelay(pdMS_TO_TICKS(s_air_hold_ms));
-    if (!at_ok("AT+CFUN=1", 20000)) {
+    vTaskDelay(pdMS_TO_TICKS(ctx->air_hold_ms));
+    if (!at_ok(ctx, "AT+CFUN=1", 20000)) {
         return false;
     }
     vTaskDelay(pdMS_TO_TICKS(2000));
@@ -222,18 +221,19 @@ static bool rf_cycle(void)
      * 不能无条件 COPS=0，否则会覆盖用户保存的手动选网配置。 */
     uint8_t op_mode, op_act;
     char op_plmn[8] = {0};
-    app_config_t *cfg = config_lock();
-    op_mode = cfg->operator_mode;
-    op_act = cfg->operator_act;
-    snprintf(op_plmn, sizeof(op_plmn), "%s", cfg->operator_code);
+    config_lock();
+    modem_cfg_t *m = config_modem(ctx->port->slot);
+    op_mode = m ? m->operator_mode : OPERATOR_MODE_AUTO;
+    op_act = m ? m->operator_act : OPERATOR_ACT_DEFAULT;
+    snprintf(op_plmn, sizeof(op_plmn), "%s", m ? m->operator_code : "");
     config_unlock();
     char *resp;
     if (op_mode == OPERATOR_MODE_MANUAL && op_plmn[0] != '\0') {
         char cops[64];
         snprintf(cops, sizeof(cops), "AT+COPS=1,2,\"%s\",%u", op_plmn, (unsigned)op_act);
-        resp = modem_at(cops, 60000);
+        resp = modem_at(ctx->port->slot, cops, 60000);
     } else {
-        resp = modem_at("AT+COPS=0", 30000);
+        resp = modem_at(ctx->port->slot, "AT+COPS=0", 30000);
     }
     free(resp);
 
@@ -242,7 +242,7 @@ static bool rf_cycle(void)
      * 清回默认值，太早下发会被这次清零覆盖，之后就一直收不到短信。
      * 所以先等 SIM 就绪，再多等几秒再配置。 */
     for (int i = 0; i < 10; i++) {
-        char *sim = modem_at("AT+CPIN?", 3000);
+        char *sim = modem_at(ctx->port->slot, "AT+CPIN?", 3000);
         bool ready = sim && strstr(sim, "READY");
         free(sim);
         if (ready) {
@@ -251,12 +251,18 @@ static bool rf_cycle(void)
         vTaskDelay(pdMS_TO_TICKS(2000));
     }
     vTaskDelay(pdMS_TO_TICKS(3000));
-    at_ok("AT+CNMI=2,2,0,0,0", 3000);
-    at_ok("AT+CMGF=0", 3000);
-    if (strcmp(modem_model(), "ML307Y") != 0) {
-        at_ok("AT+CGACT=0,1", 8000);
+    at_ok(ctx, "AT+CNMI=2,2,0,0,0", 3000);
+    at_ok(ctx, "AT+CMGF=0", 3000);
+    /* 与初始化同一口径：ML307 系列（含 ML307A）保守跳过 AT+CGACT=0,1。
+     * 依据：verify-report-20261224 §2.2 #6。 */
+    if (ctx->quirks->cgact_supported) {
+        at_ok(ctx, "AT+CGACT=0,1", 8000);
+    } else if (!ctx->cgact_skip_logged) {
+        MODEM_LOG_LINE(ctx->port->slot, "[ML307] rf_cycle：型号 %s 不支持 AT+CGACT=0,1（P0 实测），跳过",
+                 ctx->model[0] ? ctx->model : "未知");
+        ctx->cgact_skip_logged = true;
     }
-    log_line("射频已重启，等待重新注册...");
+    MODEM_LOG_LINE(ctx->port->slot, "射频已重启，等待重新注册...");
     return true;
 }
 
@@ -281,118 +287,118 @@ static int offline_minutes(int64_t up_s)
 
 static void netmon_task(void *arg)
 {
-    (void)arg;
-    log_line("蜂窝网络守护已启动：每 %d 秒查询一次基站注册（纯信令，不产生短信/流量）",
+    modem_ctx_t *ctx = arg;
+    const int slot = ctx->port->slot;
+    MODEM_LOG_LINE(ctx->port->slot, "蜂窝网络守护已启动：每 %d 秒查询一次基站注册（纯信令，不产生短信/流量）",
              NETMON_INTERVAL_MS / 1000);
 
     vTaskDelay(pdMS_TO_TICKS(NETMON_FIRST_DELAY_MS));
-    for (int i = 0; i < NETMON_INIT_WAIT_MS / 2000 && !modem_init_done(); i++) {
+    for (int i = 0; i < NETMON_INIT_WAIT_MS / 2000 && !modem_init_done(slot); i++) {
         vTaskDelay(pdMS_TO_TICKS(2000));
     }
 
-    int fail = 0;
-    int step = 0;
-    int round = 0;
-    int weak = 0;           /* 已注册但 CSQ=99 的连续次数 */
-    bool flight_logged = false;
-    bool busy_logged = false; /* 已记过「模组忙，守护暂停」日志 */
-    bool busy_timeout_logged = false; /* 已记过「窗口无心跳放行」日志 */
-    bool alerted = false;   /* 已发过"无法重连"通知（避免重复打扰） */
-    int64_t offline_up = 0; /* 掉线起点的 uptime（秒），0 表示当前在线 */
-    time_t offline_wall = 0;
-
     while (1) {
-        /* 模组复位后 +CNMI 会被清成 0,0,0,0,0（短信静默丢失），每轮复核一次 */
-        modem_sms_config_check();
-
         modem_reg_t r;
-        net_check(&r);
+        net_check(ctx, &r);
         char csq[24];
         csq_text(r.csq, csq, sizeof(csq));
 
         if (r.flight) {
-            if (!flight_logged) {
-                log_line("飞行模式已开启，暂停基站检测（关闭飞行模式后自动恢复）");
-                modem_set_ready(false); /* 射频关闭，首页不能显示「已就绪」 */
-                flight_logged = true;
+            if (!ctx->flight_logged) {
+                MODEM_LOG_LINE(ctx->port->slot, "飞行模式已开启，暂停基站检测（关闭飞行模式后自动恢复）");
+                modem_set_ready(slot, false); /* 射频关闭，首页不能显示「已就绪」 */
+                ctx->flight_logged = true;
             }
-            fail = 0;
-            weak = 0;
+            ctx->fail = 0;
+            ctx->weak = 0;
             vTaskDelay(pdMS_TO_TICKS(NETMON_INTERVAL_MS));
             continue;
         }
-        if (flight_logged) {
-            log_line("飞行模式已关闭，恢复基站检测");
-            flight_logged = false;
+        if (ctx->flight_logged) {
+            MODEM_LOG_LINE(ctx->port->slot, "飞行模式已关闭，恢复基站检测");
+            ctx->flight_logged = false;
         }
 
         /* 已注册但连续读不到信号：注册状态是卡死前的残留值，需要重启射频 */
         if (r.registered && r.csq == 99) {
-            if (++weak >= 3) {
-                log_line("已注册但连续 %d 次读不到信号（CSQ 99），判定为射频卡死", weak);
+            if (++ctx->weak >= 3) {
+                MODEM_LOG_LINE(ctx->port->slot, "已注册但连续 %d 次读不到信号（CSQ 99），判定为射频卡死", ctx->weak);
                 r.registered = false;
-                weak = 0;
+                ctx->weak = 0;
             }
         } else if (r.registered) {
-            weak = 0;
+            ctx->weak = 0;
+        }
+
+        /* F6：短信直报复核放在 busy/注册判定之后。模组正忙（切卡/软重启窗口）时
+         * 跳过：该检查是直连 at_command，不看 worker 队列，若在长事务里插队重试
+         * 20 次会把切卡/驻网拖慢。注册与掉线两种状态都在这里覆盖。 */
+        bool busy = modem_busy(slot);
+        if (!busy) {
+            /* 无 SIM 就绪时先尝试按配置解锁 SIM PIN（未配置 PIN 时 helper 立即返回，
+             * 不发 AT）；随后再做短信直报复核。 */
+            if (!r.sim_ready) {
+                modem_try_unlock_sim(slot);
+            }
+            modem_sms_config_check(slot);
         }
 
         if (r.registered) {
-            if (offline_up > 0) {
+            if (ctx->offline_up > 0) {
                 char stamp[40];
-                offline_stamp(&offline_wall, offline_up, stamp, sizeof(stamp));
-                int mins = offline_minutes(offline_up);
-                log_line("基站注册已恢复（%s，掉线约 %d 分钟）", csq, mins);
-                if (alerted) {
+                offline_stamp(&ctx->offline_wall, ctx->offline_up, stamp, sizeof(stamp));
+                int mins = offline_minutes(ctx->offline_up);
+                MODEM_LOG_LINE(ctx->port->slot, "基站注册已恢复（%s，掉线约 %d 分钟）", csq, mins);
+                if (ctx->alerted) {
                     char detail[192];
                     snprintf(detail, sizeof(detail),
                              "自 %s 起掉线、多次重连失败，现已自动恢复，掉线约 %d 分钟", stamp,
                              mins);
-                    emit(MODEM_NET_RESTORED, detail);
-                    alerted = false;
+                    emit(ctx, MODEM_NET_RESTORED, detail);
+                    ctx->alerted = false;
                 }
             }
-            fail = 0;
-            step = 0;
-            round = 0;
-            weak = 0;
-            busy_logged = false;
-            busy_timeout_logged = false;
-            offline_up = 0;
-            offline_wall = 0;
-            air_hold_reset();
-            s_registered = true;
-            modem_set_ready(true);
-            led_set(false);
+            ctx->fail = 0;
+            ctx->step = 0;
+            ctx->round = 0;
+            ctx->weak = 0;
+            ctx->busy_logged = false;
+            ctx->busy_timeout_logged = false;
+            ctx->offline_up = 0;
+            ctx->offline_wall = 0;
+            air_hold_reset(ctx);
+            ctx->registered = true;
+            modem_set_ready(slot, true);
+            led_set_slot(slot, false);
             vTaskDelay(pdMS_TO_TICKS(NETMON_INTERVAL_MS));
             continue;
         }
 
         /* 两条注册查询都无应答（固件不支持）时不下结论，只记日志 */
         if (r.at_ok && r.stat < 0) {
-            log_line("无法查询注册状态（CREG/CEREG 无应答），跳过本轮检测");
+            MODEM_LOG_LINE(ctx->port->slot, "无法查询注册状态（CREG/CEREG 无应答），跳过本轮检测");
             vTaskDelay(pdMS_TO_TICKS(NETMON_INTERVAL_MS));
             continue;
         }
 
-        fail++;
-        log_line("基站检测异常 %d/%d：AT %s，SIM %s，%s，%s", fail, NETMON_CONFIRM,
+        ctx->fail++;
+        MODEM_LOG_LINE(ctx->port->slot, "基站检测异常 %d/%d：AT %s，SIM %s，%s，%s", ctx->fail, NETMON_CONFIRM,
                  r.at_ok ? "正常" : "无应答", r.sim_ready ? "就绪" : "未就绪",
                  reg_text(r.stat), csq);
 
-        if (fail < NETMON_CONFIRM) {
+        if (ctx->fail < NETMON_CONFIRM) {
             vTaskDelay(pdMS_TO_TICKS(NETMON_INTERVAL_MS));
             continue;
         }
 
         /* 已连续确认掉线：记录掉线起点，开始自愈（日常掉线只记日志，不打扰用户） */
-        if (offline_up == 0) {
-            offline_up = esp_timer_get_time() / 1000000;
+        if (ctx->offline_up == 0) {
+            ctx->offline_up = esp_timer_get_time() / 1000000;
             time_t now = time(NULL);
-            offline_wall = now > 1700000000 ? now : 0;
+            ctx->offline_wall = now > 1700000000 ? now : 0;
             char stamp[40];
-            offline_stamp(&offline_wall, offline_up, stamp, sizeof(stamp));
-            log_line("确认掉线（自 %s 起），开始自动重连", stamp);
+            offline_stamp(&ctx->offline_wall, ctx->offline_up, stamp, sizeof(stamp));
+            MODEM_LOG_LINE(ctx->port->slot, "确认掉线（自 %s 起），开始自动重连", stamp);
         }
 
         /* 切卡等模组独占操作进行中：其流程自管复位与驻网等待，
@@ -401,84 +407,83 @@ static void netmon_task(void *arg)
          * 正常长流程（最坏十几分钟）不会误放行；心跳超 120 秒未刷新
          * （持有方异常退出、end 没执行等）才按卡死处理、放行自愈，
          * 避免守护被泄漏的窗口永久关停 */
-        bool busy = modem_busy();
-        bool stalled = busy && modem_busy_stalled();
+        bool stalled = busy && modem_busy_stalled(slot);
         if (busy && !stalled) {
-            if (!busy_logged) {
-                log_line("模组正忙（切卡等操作进行中），守护暂停自愈");
-                busy_logged = true;
+            if (!ctx->busy_logged) {
+                MODEM_LOG_LINE(ctx->port->slot, "模组正忙（切卡等操作进行中），守护暂停自愈");
+                ctx->busy_logged = true;
             }
             vTaskDelay(pdMS_TO_TICKS(NETMON_INTERVAL_MS));
             continue;
         }
         if (stalled) {
-            if (!busy_timeout_logged) {
-                log_line("独占窗口 120 秒无心跳刷新，按卡死处理，放行自愈");
-                busy_timeout_logged = true;
+            if (!ctx->busy_timeout_logged) {
+                MODEM_LOG_LINE(ctx->port->slot, "独占窗口 120 秒无心跳刷新，按卡死处理，放行自愈");
+                ctx->busy_timeout_logged = true;
             }
             /* 落穿到下面的自愈流程 */
         } else {
-            busy_timeout_logged = false;
-            if (busy_logged) {
-                log_line("模组操作已结束，守护恢复自愈");
-                busy_logged = false;
+            ctx->busy_timeout_logged = false;
+            if (ctx->busy_logged) {
+                MODEM_LOG_LINE(ctx->port->slot, "模组操作已结束，守护恢复自愈");
+                ctx->busy_logged = false;
             }
         }
-        s_registered = false;
-        modem_set_ready(false);
-        led_set(true);
+        ctx->registered = false;
+        modem_set_ready(slot, false);
+        led_set_slot(slot, true);
 
-        step++;
-        if (step > 3) {
+        ctx->step++;
+        if (ctx->step > 3) {
             /* 一轮 = 射频重启 + 软重启 + 硬重启全部失败：此时才值得打扰用户 */
-            step = 1;
-            round++;
+            ctx->step = 1;
+            ctx->round++;
             char stamp[40];
-            offline_stamp(&offline_wall, offline_up, stamp, sizeof(stamp));
-            if (round < NETMON_ALERT_ROUNDS) {
-                log_line("自愈第 %d 轮失败（未达 %d 次飞行模式重连阈值，继续重试），%d 秒后重试",
-                         round, NETMON_ALERT_ROUNDS, NETMON_ROUND_BACKOFF_MS / 1000);
-            } else if (!alerted) {
+            offline_stamp(&ctx->offline_wall, ctx->offline_up, stamp, sizeof(stamp));
+            if (ctx->round < NETMON_ALERT_ROUNDS) {
+                MODEM_LOG_LINE(ctx->port->slot, "自愈第 %d 轮失败（未达 %d 次飞行模式重连阈值，继续重试），%d 秒后重试",
+                         ctx->round, NETMON_ALERT_ROUNDS, NETMON_ROUND_BACKOFF_MS / 1000);
+            } else if (!ctx->alerted) {
                 char detail[192];
                 snprintf(detail, sizeof(detail),
                          "自 %s 起掉线，已连续 %d 次飞行模式重连（含软/硬重启）均未成功，仍在持续重试",
-                         stamp, round);
-                log_line("自愈 %d 轮均失败，发送一次通知：%s", round, detail);
-                emit(MODEM_NET_FAILED, detail);
-                alerted = true;
+                         stamp, ctx->round);
+                MODEM_LOG_LINE(ctx->port->slot, "自愈 %d 轮均失败，发送一次通知：%s", ctx->round, detail);
+                emit(ctx, MODEM_NET_FAILED, detail);
+                ctx->alerted = true;
             } else {
-                log_line("自愈第 %d 轮仍失败（已通知过，不再重复发送），%d 秒后重试", round,
+                MODEM_LOG_LINE(ctx->port->slot, "自愈第 %d 轮仍失败（已通知过，不再重复发送），%d 秒后重试", ctx->round,
                          NETMON_ROUND_BACKOFF_MS / 1000);
             }
             vTaskDelay(pdMS_TO_TICKS(NETMON_ROUND_BACKOFF_MS));
         }
 
         bool ok = false;
-        if (step == 1) {
-            ok = rf_cycle() && wait_registered(NETMON_REG_WAIT_MS);
+        if (ctx->step == 1) {
+            ok = rf_cycle(ctx) && wait_registered(ctx, NETMON_REG_WAIT_MS);
             if (!ok) {
-                air_hold_escalate(); /* 这次飞行模式没能救回来：下次保持更久 */
+                air_hold_escalate(ctx); /* 这次飞行模式没能救回来：下次保持更久 */
             }
-        } else if (step == 2) {
-            log_line("自愈 2/3：软重启模组（AT+CFUN=1,1）");
-            ok = modem_soft_reset(NETMON_RESET_TIMEOUT_MS);
+        } else if (ctx->step == 2) {
+            MODEM_LOG_LINE(ctx->port->slot, "自愈 2/3：软重启模组（AT+CFUN=1,1）");
+            ok = modem_soft_reset(slot, NETMON_RESET_TIMEOUT_MS);
         } else {
-            log_line("自愈 3/3：硬重启模组（EN 断电）");
-            ok = modem_hard_reset(NETMON_RESET_TIMEOUT_MS);
+            MODEM_LOG_LINE(ctx->port->slot, "自愈 3/3：硬重启模组（EN 断电）");
+            ok = modem_hard_reset(slot, NETMON_RESET_TIMEOUT_MS);
         }
 
         if (ok) {
-            log_line("基站重连成功（第 %d 级措施，掉线约 %d 分钟）", step,
-                     offline_minutes(offline_up));
-            fail = 0;
-            step = 0;
-            round = 0;
-            air_hold_reset();
-            s_registered = true;
-            modem_set_ready(true);
-            led_set(false);
+            MODEM_LOG_LINE(ctx->port->slot, "基站重连成功（第 %d 级措施，掉线约 %d 分钟）", ctx->step,
+                     offline_minutes(ctx->offline_up));
+            ctx->fail = 0;
+            ctx->step = 0;
+            ctx->round = 0;
+            air_hold_reset(ctx);
+            ctx->registered = true;
+            modem_set_ready(slot, true);
+            led_set_slot(slot, false);
         } else {
-            log_line("第 %d 级基站重连失败，继续升级处理", step);
+            MODEM_LOG_LINE(ctx->port->slot, "第 %d 级基站重连失败，继续升级处理", ctx->step);
             vTaskDelay(pdMS_TO_TICKS(NETMON_STEP_GAP_MS));
         }
     }
@@ -486,24 +491,56 @@ static void netmon_task(void *arg)
 
 void modem_set_net_event_handler(modem_net_cb_t cb)
 {
-    s_cb = cb;
-}
-
-void modem_net_info(modem_reg_t *out)
-{
-    if (out) {
-        *out = s_last;
+    /* 每个 slot 一份回调：双卡时任一张卡的自愈事件都要能上抛（回调里带 slot）。 */
+    const int slots = modem_slot_count();
+    for (int slot = 0; slot < slots; slot++) {
+        modem_ctx_t *ctx = modem_ctx_get(slot);
+        if (ctx) {
+            ctx->net_cb = cb;
+        }
     }
 }
 
-bool modem_registered(void)
+void modem_net_info(int slot, modem_reg_t *out)
 {
-    return s_registered;
+    modem_ctx_t *ctx = modem_ctx_get(slot);
+    if (out) {
+        if (ctx) {
+            *out = ctx->last;
+        } else {
+            memset(out, 0, sizeof(*out));
+            out->stat = -1;
+            out->csq = -1;
+        }
+    }
 }
 
-void modem_watchdog_start(void)
+bool modem_registered(int slot)
 {
-    if (xTaskCreate(netmon_task, "netmon", 4096, NULL, 3, NULL) != pdPASS) {
-        log_line("蜂窝网络守护任务创建失败");
+    modem_ctx_t *ctx = modem_ctx_get(slot);
+    return ctx && ctx->registered;
+}
+
+void modem_netmon_start(modem_ctx_t *ctx)
+{
+    ctx->registered = true; /* 首次检测前不改变 modem_ready() 的判断 */
+    ctx->air_hold_ms = NETMON_AIR_HOLD_MIN_MS;
+    ctx->last.stat = -1;
+    ctx->last.csq = -1;
+    ctx->fail = 0;
+    ctx->step = 0;
+    ctx->round = 0;
+    ctx->weak = 0;
+    ctx->flight_logged = false;
+    ctx->busy_logged = false;
+    ctx->busy_timeout_logged = false;
+    ctx->alerted = false;
+    ctx->offline_up = 0;
+    ctx->offline_wall = 0;
+
+    char name[16];
+    snprintf(name, sizeof(name), "netmon%u", (unsigned)ctx->port->slot);
+    if (xTaskCreate(netmon_task, name, 4096, ctx, 3, &ctx->netmon) != pdPASS) {
+        MODEM_LOG_LINE(ctx->port->slot, "蜂窝网络守护任务创建失败");
     }
 }

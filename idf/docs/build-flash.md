@@ -27,14 +27,25 @@ idf.py --version                        # 期望输出 ESP-IDF v6.1.1
 
 ```powershell
 cd idf
-idf.py build                 # 首次会自动按 sdkconfig.defaults 生成 sdkconfig（esp32c3）
+idf.py build                 # 单卡；首次会自动按 sdkconfig.defaults 生成 sdkconfig（esp32c3）
 ```
 
-- 修改 `sdkconfig.defaults` 后必须删除 `sdkconfig` 再编译，否则新默认值不会生效。
-- 产物：`idf/build/sms_forwarder.bin`（约 1.2MB，app 分区 3MB）。
+双卡 profile 用独立 build 目录和 sdkconfig，**两个 defaults 叠加**（不是二选一）：
+
+```powershell
+idf.py -B build-dual -DIDF_TARGET=esp32c3 `
+  -DSDKCONFIG=sdkconfig.dual `
+  -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.dual" build
+```
+
+- 修改 `sdkconfig.defaults*` 后必须删除对应的 `sdkconfig` / `sdkconfig.dual` 再编译，
+  否则新默认值不会生效（P7a 的 `CONFIG_FREERTOS_USE_TRACE_FACILITY=y` 就是这种全局选项）。
+- 产物：`idf/build/sms_forwarder.bin`（单卡）/ `idf/build-dual/sms_forwarder.bin`（双卡），
+  当前约 1.62MB，app 槽 `0x1F0000`（约 1.94MB）。两个 profile 的分区表相同。
 - 工程路径不能含中文（Arduino 版本同样的限制）；本仓库路径为纯 ASCII。
 - 首次构建会从组件仓库拉取 `espressif/mdns`（版本记录在 `dependencies.lock`），
   需要能访问 `components.espressif.com`；离线环境会构建失败。
+- 双卡页面/配置/RESET/eSIM/`/health` 等差异汇总见 [dual-card.md](dual-card.md)。
 
 ## 3. 烧录
 
@@ -42,13 +53,36 @@ idf.py build                 # 首次会自动按 sdkconfig.defaults 生成 sdkc
 idf.py -p COM3 flash         # 按实际串口修改
 ```
 
-分区表 `partitions.csv`：
+分区表 `partitions.csv`（OTA 双槽；两 profile 共用）：
 
 | 名称 | 类型 | 偏移 | 大小 |
 |---|---|---|---|
 | nvs | data/nvs | 0x9000 | 24KB |
 | phy_init | data/phy | 0xF000 | 4KB |
-| factory | app/factory | 0x10000 | 3MB |
+| otadata | data/ota | 0x10000 | 8KB |
+| app0 | app/ota_0 | 0x20000 | 0x1F0000 |
+| app1 | app/ota_1 | 0x210000 | 0x1F0000 |
+
+- 双卡：`idf.py -B build-dual -p COM3 flash`（沿用 build-dual 的配置）。
+- 手动分段/merged 包偏移：bootloader `0x0`、partition-table `0x8000`、ota_data_initial `0x10000`、
+  app `0x20000`。**不要用 merged bin 覆盖 `0x0`**（会把 `0x9000` 的 NVS 配置抹成 0xFF）。
+- `ota_data_initial` 只在首次/救砖时写；正常 OTA 由 otadata 记录当前槽。
+
+### 3.1 OTA 上传
+
+1. 网页「固件升级」上传 **app 镜像**（`sms_forwarder.bin`，不是 merged 包），文件内
+   `esp_app_desc_t.project_name` 必须是 `sms_forwarder`；
+2. 设备写另一个 app 槽 → 校验 → 重启；新固件联网稳定 45 秒后才确认，不确认会自动回滚；
+3. OTA **不动 NVS**：WiFi、每卡 APN/选网/本机号/黑名单、SIM PIN、定时任务、eSIM 配置全部保留；
+4. 可区分的包名（本地产出）：
+
+```powershell
+New-Item -ItemType Directory -Force idf/dist | Out-Null
+Copy-Item idf/build/sms_forwarder.bin      idf/dist/sms_forwarder-single-ota.bin
+Copy-Item idf/build-dual/sms_forwarder.bin idf/dist/sms_forwarder-dual-ota.bin
+```
+
+CI 发布的是单卡包；双卡 OTA 需自行构建并使用 `sms_forwarder-dual-ota.bin`。
 
 ## 4. 查看日志
 

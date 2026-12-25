@@ -1,6 +1,8 @@
 idf_component_register(
     SRCS
         "src/at_client.c"
+        "src/modem_port.c"
+        "src/modem_quirks.c"
         "src/pdu.c"
         "src/sms_assembler.c"
         "src/modem_hw.c"

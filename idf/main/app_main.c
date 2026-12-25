@@ -2,6 +2,8 @@
 #include <string.h>
 
 #include "core/config.h"
+#include "core/health.h"
+#include "sdkconfig.h"
 #include "core/log.h"
 #include "esim/esim.h"
 #include "esp_heap_caps.h"
@@ -49,15 +51,16 @@ static void on_net_event(heartbeat_event_t ev, const char *ip)
  * 模组自愈结果：只有「多轮重启仍连不上」和「之后恢复」才发通知，
  * 日常掉线重连不打扰用户（只在日志里记录）。
  */
-static void on_modem_event(modem_net_event_t ev, const char *detail)
+static void on_modem_event(int slot, modem_net_event_t ev, const char *detail)
 {
     char url[48];
     snprintf(url, sizeof(url), "http://%s/", wifi_ip());
-    if (ev == MODEM_NET_FAILED) {
-        forwarder_notify_device("4G 网络无法自动重连", detail, url);
-    } else {
-        forwarder_notify_device("4G 网络已恢复", detail, url);
-    }
+    char body[288];
+    snprintf(body, sizeof(body), "%s\n设备地址: %s", detail ? detail : "", url);
+    /* 双卡时 notify_system_ex(slot) 会在标题/正文前加 [标签]/[卡N]；
+     * 单卡 profile 不产生前缀，正文与 P4 之前保持一致。 */
+    const char *title = ev == MODEM_NET_FAILED ? "4G 网络无法自动重连" : "4G 网络已恢复";
+    notify_system_ex(slot, title, body, PUSH_FILTER_ALL);
 }
 
 typedef struct {
@@ -90,17 +93,48 @@ static void boot_notice_targets(bool *indep, bool *time_dep)
     *time_dep = t;
 }
 
+/**
+ * 双卡 profile 的启动通知汇总每卡状态（单卡保持原文案不变）。
+ * 只读各自的 modem_ready()/modem_init_done()，不同 slot 之间不共享状态。
+ * 卡标签/更细的文案留 P3。
+ */
+static void boot_modem_summary(char *out, size_t cap)
+{
+    out[0] = '\0';
+    const int slots = modem_slot_count();
+    if (slots <= 1) {
+        return;
+    }
+    size_t used = 0;
+    for (int i = 0; i < slots && used + 1 < cap; i++) {
+        const char *st = modem_ready(i) ? "已就绪"
+                          : (modem_init_done(i) ? "未就绪" : "初始化中");
+        int n = snprintf(out + used, cap - used, "%s4G#%d %s", i ? "，" : "", i + 1, st);
+        if (n < 0) {
+            break;
+        }
+        used += (size_t)n;
+        if (used >= cap) {
+            used = cap - 1;
+        }
+    }
+}
+
 static void send_boot_notice(push_time_filter_t filter)
 {
     char url[48];
     snprintf(url, sizeof(url), "http://%s/", s_boot_notice.ip);
+    char mod[96];
+    boot_modem_summary(mod, sizeof(mod));
     if (s_boot_notice.ip_changed) {
-        char detail[96];
-        snprintf(detail, sizeof(detail), "地址已变化：%s → %s", s_boot_notice.last_ip,
-                 s_boot_notice.ip);
+        char detail[192];
+        snprintf(detail, sizeof(detail), "地址已变化：%s → %s%s%s", s_boot_notice.last_ip,
+                 s_boot_notice.ip, mod[0] ? "；" : "", mod);
         forwarder_notify_device_ex("设备网络地址已变化", detail, url, filter);
     } else {
-        forwarder_notify_device_ex("短信转发器已启动", "设备已启动", url, filter);
+        char detail[160];
+        snprintf(detail, sizeof(detail), "设备已启动%s%s", mod[0] ? "；" : "", mod);
+        forwarder_notify_device_ex("短信转发器已启动", detail, url, filter);
     }
 }
 
@@ -108,10 +142,20 @@ void app_main(void)
 {
     log_init();
     log_line("=== 短信转发器启动（ESP-IDF）===");
+#if CONFIG_SMSF_BOARD_DUAL_ML307A
+    log_line("EXPERIMENTAL dual profile（CONFIG_SMSF_BOARD_DUAL_ML307A=y）：双卡链路；"
+             "Web/调度/eSIM 仍以卡 1 为主");
+#endif
     log_line("复位原因: %d，可用内存: %u KB", (int)esp_reset_reason(),
              (unsigned)(esp_get_free_heap_size() / 1024));
 
     config_init();
+    health_init();
+    esp_reset_reason_t reset = esp_reset_reason();
+    log_line("[HEALTH] boot_count=%u reset_reason=%d(%s) version=%s profile=%s heap_free=%uKB",
+             (unsigned)health_boot_count(), (int)reset, health_reset_reason_text(reset),
+             health_version(), health_profile_name(),
+             (unsigned)(heap_caps_get_free_size(MALLOC_CAP_8BIT) / 1024));
     notify_init();
     forwarder_init();
     sched_init();
@@ -162,6 +206,16 @@ void app_main(void)
     modem_set_net_event_handler(on_modem_event);
     modem_start();
     esim_init();
+
+#if CONFIG_SMSF_BOARD_DUAL_ML307A
+    /* 双卡 profile 的内存诊断快照（单卡不打，保持日志逐字节不变）。
+     * 注意 modem 初始化是异步的，这一行是 app_main 初始化完成时的即时值；
+     * 待两卡都注册后可用 /status 或日志再核对稳态。 */
+    log_line("DUAL HEAP: free=%uKB largest=%uKB min=%uKB",
+             (unsigned)(esp_get_free_heap_size() / 1024),
+             (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) / 1024),
+             (unsigned)(esp_get_minimum_free_heap_size() / 1024));
+#endif
 
     if (!ip_changed && !config_any_valid()) {
         log_line("尚未配置通知方式，请访问 http://%s/ 完成配置", ip);

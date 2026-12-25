@@ -282,6 +282,11 @@ body.chan-dirty main{padding-bottom:150px}
     <div class="top">
       <div><h1 id="pageTitle">概览</h1><p id="pageSub">设备、网络与最近动态</p></div>
       <div class="grow"></div>
+      <div class="seg" id="simSeg" role="group" aria-label="SIM 卡筛选" style="display:none">
+        <button type="button" data-sim="0">全部</button>
+        <button type="button" data-sim="1">卡1</button>
+        <button type="button" data-sim="2">卡2</button>
+      </div>
       <div class="seg" id="themeSeg" role="group" aria-label="主题">
         <button type="button" data-pref="dark">深色</button>
         <button type="button" data-pref="light">浅色</button>
@@ -302,6 +307,7 @@ body.chan-dirty main{padding-bottom:150px}
         <div class="card"><div class="head">空闲内存</div><div class="val" id="vHeap">--</div><div class="sub">堆剩余</div></div>
         <div class="card"><div class="head">4G 模组</div><div class="val" id="vModem">--</div><div class="sub" id="subModem">--</div></div>
       </div>
+      <div class="grid two" id="simGrid" style="margin-top:14px;display:none"></div>
 
       <div class="grid two" style="margin-top:14px">
         <div class="card">
@@ -332,6 +338,9 @@ body.chan-dirty main{padding-bottom:150px}
     <section class="page" id="p-keepalive">
       <div class="card">
         <div class="head">发送短信</div>
+        <div class="field" id="mSimRow" style="margin-top:12px;display:none"><label>发送卡</label>
+          <select id="mSim"></select>
+        </div>
         <div class="field" style="margin-top:12px">
           <label>目标号码</label>
           <input id="mPhone" list="numList" inputmode="tel" placeholder="17612345678">
@@ -349,6 +358,9 @@ body.chan-dirty main{padding-bottom:150px}
       <div class="card" style="margin-top:14px">
         <div class="head">保号操作</div>
         <div class="tip" style="margin:6px 0 12px">通过模组主动联网，用于保持 SIM 卡在线；执行时会短暂激活数据连接</div>
+        <div class="field" id="keepSimRow" style="display:none;margin-bottom:10px"><label>使用卡</label>
+          <select id="keepSim"></select>
+        </div>
         <div class="grid two">
           <div>
             <div class="field"><label>Ping 目标</label><input id="keepPingHost" value="qq.com" placeholder="IP 或域名"></div>
@@ -382,6 +394,9 @@ body.chan-dirty main{padding-bottom:150px}
               </select>
             </div>
             <div class="field"><label>执行时间</label><input type="datetime-local" id="taskAt"></div>
+          </div>
+          <div class="field" id="taskSimRow" style="display:none"><label>使用卡</label>
+            <select id="taskSim"></select>
           </div>
           <div class="field" id="taskPhoneRow"><label>目标号码</label><input id="taskPhone" inputmode="tel" placeholder="13800138000"></div>
           <div class="field" id="taskTextRow"><label>短信内容</label><textarea id="taskText" rows="2" placeholder="例如：保号短信"></textarea></div>
@@ -454,6 +469,9 @@ body.chan-dirty main{padding-bottom:150px}
 
       <div class="card" style="margin-top:14px">
         <div class="head">号码黑名单</div>
+        <div class="field" id="blkSimRow" style="margin-top:10px;display:none"><label>哪张卡</label>
+          <select id="blkSim"></select>
+        </div>
         <div class="field" style="margin-top:10px"><textarea id="blacklist" rows="3" placeholder="每行一个号码"></textarea></div>
         <div class="row"><button class="btn pri" data-save="blacklist"><span class="spinner"></span>保存黑名单</button></div>
       </div>
@@ -475,6 +493,9 @@ body.chan-dirty main{padding-bottom:150px}
 
       <div class="card" style="margin-top:14px">
         <div class="head">本机号码</div>
+        <div class="field" id="selfSimRow" style="margin-top:10px;display:none"><label>哪张卡</label>
+          <select id="selfSim"></select>
+        </div>
         <div class="field" style="margin-top:10px">
           <label>SIM 卡号码</label>
           <input id="selfPhone" inputmode="tel" placeholder="留空则由开机自动尝试读取">
@@ -522,7 +543,19 @@ body.chan-dirty main{padding-bottom:150px}
     </section>
 
 <section class="page" id="p-device">
-      <div class="card">
+      <div class="card" id="devSimCard" style="display:none">
+        <div class="head">按卡配置</div>
+        <div class="grid two" style="margin-top:10px">
+          <div class="field"><label>配置哪张卡</label><select id="devSim"></select></div>
+          <div class="field"><label>显示名（可选）</label>
+            <input id="devLabel" maxlength="23" placeholder="留空显示 卡N" autocomplete="off" spellcheck="false">
+          </div>
+        </div>
+        <div class="row" style="margin-top:10px"><button class="btn pri" data-save="label"><span class="spinner"></span>保存显示名</button></div>
+        <div class="tip" style="margin-top:8px">显示名用于日志卡片标签、通知标题前缀 [标签] 与自定义模板变量 {sim_label}；本页选网、APN、查询与维护按钮都作用于所选的卡。</div>
+      </div>
+
+      <div class="card" style="margin-top:14px">
         <div class="head">选网配置</div>
         <div class="grid two" style="margin-top:10px">
           <div class="field"><label>选网模式</label>
@@ -564,6 +597,23 @@ body.chan-dirty main{padding-bottom:150px}
       </div>
 
       <div class="card" style="margin-top:14px">
+        <div class="head">SIM PIN（按卡）</div>
+        <div class="tip" style="margin:6px 0 10px">只有 SIM 启用了 PIN 时才需要填写：4–8 位数字。留空表示保持不变；已保存的 PIN 不会回显。每次启动每卡最多自动尝试 2 次，PUK 锁定时不会猜测。</div>
+        <div class="grid two">
+          <div class="field"><label><span>SIM1 PIN</span> <span class="chip" id="sim1PinState">--</span></label>
+            <input id="sim1Pin" type="password" inputmode="numeric" maxlength="8" autocomplete="new-password" placeholder="留空保持">
+            <label style="display:flex;align-items:center;gap:6px;margin-top:6px"><input type="checkbox" id="sim1PinClear" style="width:auto">清除已保存的 PIN</label>
+          </div>
+          <div class="field"><label><span>SIM2 PIN</span> <span class="chip" id="sim2PinState">--</span></label>
+            <input id="sim2Pin" type="password" inputmode="numeric" maxlength="8" autocomplete="new-password" placeholder="留空保持">
+            <label style="display:flex;align-items:center;gap:6px;margin-top:6px"><input type="checkbox" id="sim2PinClear" style="width:auto">清除已保存的 PIN</label>
+          </div>
+        </div>
+        <div class="row" style="margin-top:12px"><button class="btn pri" data-save="simpin"><span class="spinner"></span>保存 SIM PIN</button></div>
+        <div class="tip" style="margin-top:8px">保存后需重启设备或重新初始化模组才生效；错误 PIN 最多尝试 2 次，请确认后再保存。</div>
+      </div>
+
+      <div class="card" style="margin-top:14px">
         <div class="head">模组信息查询</div>
         <div class="row" style="margin-top:10px">
           <button class="btn sm" data-act="ati">查询固件</button>
@@ -590,6 +640,7 @@ body.chan-dirty main{padding-bottom:150px}
           <button class="btn sm" data-act="modem_hardreset">硬重启模组</button>
           <button class="btn sm danger" data-act="system_restart">重启设备</button>
         </div>
+        <div class="tip" style="margin-top:8px">硬重启 = EN 复位序列 + AT+CFUN=1,1 兜底。ML307 在运行中拉低 EN 通常无法真正断电，若模组彻底无响应，请手动断电后重新上电。</div>
       </div>
     </section>
 
@@ -597,10 +648,14 @@ body.chan-dirty main{padding-bottom:150px}
       <div class="card">
         <div class="row" style="justify-content:space-between">
           <div>
-            <div class="head">eSIM 配置</div>
+            <div class="head">eSIM 配置 <span class="chip" id="esimBusy" style="display:none">执行中</span></div>
             <div class="tip" id="esimEid" style="margin-top:6px">正在读取…</div>
           </div>
           <button class="btn sm" id="esimRefresh">重新读取</button>
+        </div>
+        <div class="seg" id="esimSimSeg" role="group" aria-label="选择 eSIM 卡" style="display:none;margin-top:12px">
+          <button type="button" data-esim-sim="1">卡1</button>
+          <button type="button" data-esim-sim="2">卡2</button>
         </div>
         <div id="esimList" style="margin-top:12px"><span class="empty">正在读取 eSIM 配置…</span></div>
         <div class="tip" id="esimTip" style="margin-top:10px">
@@ -1015,7 +1070,7 @@ jsQR 1.4.0 — https://github.com/cozmo/jsQR — Apache License 2.0
   var NEED = {1:[1,0,0,0],2:[1,0,0,0],3:[1,0,0,0],4:[1,1,0,0],5:[0,1,1,0],6:[0,1,0,0],7:[1,0,0,1],8:[1,1,0,0],9:[1,1,0,0],10:[0,1,1,0]};
   var LABEL = {4:['加签 secret',''],5:['token','渠道 wechat/app/extension'],6:['sendkey',''],7:['',''],8:['签名 secret（可空）',''],9:['token',''],10:['chat_id','bot token']};
 
-  var S = { page:'overview', status:{}, logs:[], logKey:'', logPending:0, filter:'all', search:'', hist:{}, sent:[], nums:[], ats:[], tasks:[], ota:null, chanBase:'', chanDirty:false };
+  var S = { page:'overview', status:{}, logs:[], logKey:'', logPending:0, filter:'all', search:'', hist:{}, sent:[], nums:[], ats:[], tasks:[], ota:null, chanBase:'', chanDirty:false, sims:[], cfg:null, simSig:'', sim:(parseInt(LS.getItem('simPref') || '0', 10) || 0) };
 
   function esc(s){ return String(s == null ? '' : s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
   function api(path, opts){
@@ -1116,6 +1171,142 @@ jsQR 1.4.0 — https://github.com/cozmo/jsQR — Apache License 2.0
     } catch(e){}
   }
   function saveLocal(){ LS.setItem('nums', JSON.stringify(S.nums)); LS.setItem('ats', JSON.stringify(S.ats)); }
+
+  /* ---------- 双卡：作用卡选择（顶部筛选 / 各表单单独选择） ---------- */
+  function simCount(){
+    if (S.sims && S.sims.length) return S.sims.length;
+    if (S.cfg && S.cfg.modems && S.cfg.modems.length) return S.cfg.modems.length;
+    return 1;
+  }
+  function dualSim(){ return simCount() > 1; }
+  function simFallbackName(n){ return curLang() === 'en' ? ('SIM' + n) : ('卡' + n); }
+  function simMeta(n){
+    if (S.sims && S.sims[n - 1]) return S.sims[n - 1];
+    if (S.cfg && S.cfg.modems) return S.cfg.modems[n - 1] || null;
+    return null;
+  }
+  function simName(n){
+    var m = simMeta(n);
+    return (m && m.label) ? m.label : simFallbackName(n);
+  }
+  function fillSimSelect(sel, includeAll){
+    if (!sel) return;
+    var prev = sel.value, count = simCount();
+    sel.innerHTML = '';
+    if (includeAll) {
+      var oa = document.createElement('option');
+      oa.value = '0'; oa.textContent = '全部';
+      sel.appendChild(oa);
+    }
+    for (var i = 1; i <= count; i++) {
+      var o = document.createElement('option');
+      o.value = String(i); o.textContent = simName(i);
+      sel.appendChild(o);
+    }
+    var valid = false;
+    for (var j = 0; j < sel.options.length; j++) if (sel.options[j].value === prev) valid = true;
+    sel.value = valid ? prev
+      : (includeAll ? String(S.sim || 0)
+        : (S.sim && (sel.id === 'mSim' || sel.id === 'keepSim') ? String(S.sim) : '1'));
+  }
+  function selSim(id, dflt){
+    var el = $(id);
+    var v = el ? parseInt(el.value, 10) : 0;
+    if (!(v >= 1)) v = dflt || 1;
+    if (v > simCount()) v = simCount();
+    return v;
+  }
+  function renderSimCards(){
+    var host = $('simGrid');
+    if (!host) return;
+    if (!dualSim()) { host.style.display = 'none'; host.innerHTML = ''; return; }
+    host.style.display = '';
+    host.innerHTML = '';
+    for (var i = 1; i <= simCount(); i++) {
+      if (S.sim && S.sim !== i) continue;
+      var m = simMeta(i) || {}, ready = !!m.ready;
+      var sig = (typeof m.csq === 'number' && m.csq >= 0) ? (m.csq === 99 ? '无信号' : '信号 ' + m.csq) : '';
+      var d = document.createElement('div');
+      d.className = 'card';
+      d.innerHTML = '<div class="head">' + esc(simName(i)) + '</div>' +
+        '<div class="val" style="color:' + (ready ? 'var(--ok)' : 'var(--err)') + '">' +
+        (ready ? '已就绪' : '未就绪') + '</div>' +
+        '<div class="sub">' + esc(m.model || '--') + (sig ? ' · ' + esc(sig) : '') +
+        (m.self_phone ? ' · ' + esc(m.self_phone) : '') + '</div>';
+      host.appendChild(d);
+    }
+  }
+  function syncSimUi(){
+    var dual = dualSim();
+    $('simSeg').style.display = dual ? '' : 'none';
+    ['mSimRow', 'keepSimRow', 'taskSimRow', 'selfSimRow', 'blkSimRow'].forEach(function(id){
+      var el = $(id); if (el) el.style.display = dual ? '' : 'none';
+    });
+    $('devSimCard').style.display = dual ? '' : 'none';
+    if (!dual && S.sim) { S.sim = 0; LS.setItem('simPref', '0'); }
+    document.querySelectorAll('#simSeg button').forEach(function(b){
+      var n = parseInt(b.getAttribute('data-sim'), 10) || 0;
+      b.classList.toggle('on', n === (S.sim || 0));
+      b.textContent = n ? simName(n) : '全部';
+    });
+    /* 下拉选项只在卡数/名称变化时重建，避免每次状态轮询把正在操作的列表重置 */
+    var sig = '';
+    for (var i = 1; i <= simCount(); i++) sig += i + ':' + simName(i) + ';';
+    if (sig !== S.simSig) {
+      S.simSig = sig;
+      fillSimSelect($('mSim'));
+      fillSimSelect($('keepSim'));
+      fillSimSelect($('taskSim'));
+      fillSimSelect($('devSim'));
+      fillSimSelect($('selfSim'));
+      fillSimSelect($('blkSim'));
+      if (S.sim) {
+        ['devSim', 'selfSim', 'blkSim'].forEach(function(id){
+          var el = $(id); if (el) el.value = String(S.sim);
+        });
+      }
+    }
+    renderSimCards();
+    syncEsimSimUi();
+  }
+  function applySimScope(value){
+    S.sim = value || 0;
+    LS.setItem('simPref', String(S.sim));
+    if (S.sim) {
+      ['mSim', 'keepSim', 'devSim'].forEach(function(id){
+        var el = $(id); if (el) el.value = String(S.sim);
+      });
+    }
+    syncSimUi();
+    if (S.page === 'logs') { renderLogsFull(); jumpToLogBottom(); }
+    if (S.page === 'device') { loadDeviceFields(); loadSelfFields(); loadBlkFields(); loadFlightState(); }
+  }
+  function devSimVal(){ return selSim('devSim', 1); }
+  function loadDeviceFields(){
+    if (!$('operMode') || !S.cfg || !S.cfg.modems) return;
+    var m = S.cfg.modems[devSimVal() - 1] || {};
+    $('devLabel').value = m.label || '';
+    $('operMode').value = m.operator_mode === 1 ? '1' : '0';
+    $('operCode').value = m.operator_code || '';
+    $('operAct').value = (m.operator_act === 0 || m.operator_act === 2 || m.operator_act === 7)
+      ? String(m.operator_act) : '7';
+    $('apn').value = m.apn || '';
+    $('apnUser').value = m.apn_user || '';
+    /* modems[] 不回显密码：单卡沿用旧顶层 apn_pass 预填（保存语义与旧版一致）；
+     * 双卡留空，保存时空密码不提交，避免误清另一张卡已存的密码。 */
+    $('apnPass').value = dualSim() ? '' : ((S.cfg && S.cfg.apn_pass) || '');
+    syncOperatorForm();
+  }
+  function loadSelfFields(){
+    if (!S.cfg || !S.cfg.modems) return;
+    var m = S.cfg.modems[selSim('selfSim', 1) - 1] || {};
+    $('selfPhone').value = m.self_phone || '';
+  }
+  function loadBlkFields(){
+    if (!S.cfg || !S.cfg.modems) return;
+    var m = S.cfg.modems[selSim('blkSim', 1) - 1] || {};
+    $('blacklist').value = m.blacklist || '';
+  }
 
   /* ---------- 导航（固定顺序，不按使用频率重排） ---------- */
   function renderNav(){
@@ -1225,6 +1416,13 @@ jsQR 1.4.0 — https://github.com/cozmo/jsQR — Apache License 2.0
     $('aboutName').textContent = s.device_name ? s.device_name + '.local' : '--';
     if (s.admin_phone) $('kAdmin').textContent = s.admin_phone;
     $('kSelf').textContent = s.self_phone || '--';
+    /* 双卡：保存每卡状态并刷新选择器；顶部选中某卡时首页只显示该卡，本机号码也跟着换 */
+    if (Array.isArray(s.sims) && s.sims.length) S.sims = s.sims;
+    syncSimUi();
+    if (S.sim && s.sims && s.sims[S.sim - 1]) {
+      var cur = s.sims[S.sim - 1];
+      $('kSelf').textContent = cur.self_phone || '--';
+    }
   }
   function loadStatus(){ return api('/status').then(applyStatus).catch(function(){}); }
   /* 邮件通道状态：关闭 / 已配置 / 未配置（mail_enabled 缺失时按开启处理） */
@@ -1261,22 +1459,24 @@ jsQR 1.4.0 — https://github.com/cozmo/jsQR — Apache License 2.0
       $('smtpPass').value = cfg.smtp_pass || '';
       $('smtpTo').value = cfg.smtp_to || '';
       $('adminPhone').value = cfg.admin_phone || '';
-      $('selfPhone').value = cfg.self_phone || '';
-      $('blacklist').value = cfg.blacklist || '';
-      $('operMode').value = cfg.operator_mode === 1 ? '1' : '0';
-      $('operCode').value = cfg.operator_code || '';
-      $('operAct').value = (cfg.operator_act === 0 || cfg.operator_act === 2 || cfg.operator_act === 7)
-        ? String(cfg.operator_act) : '7';
-      $('apn').value = cfg.apn || '';
-      $('apnUser').value = cfg.apn_user || '';
-      $('apnPass').value = cfg.apn_pass || '';
+      S.cfg = cfg;
+      $('sim1Pin').value = '';
+      $('sim1PinClear').checked = false;
+      $('sim2Pin').value = '';
+      $('sim2PinClear').checked = false;
+      $('sim1PinState').textContent = cfg.sim1_pin_set ? '已设置' : '未设置';
+      $('sim2PinState').textContent = cfg.sim2_pin_set ? '已设置' : '未设置';
       $('netMode').value = cfg.net_static ? '1' : '0';
       $('netIp').value = cfg.net_ip || '';
       $('netMask').value = cfg.net_mask || '';
       $('netGw').value = cfg.net_gw || '';
       $('netDns').value = cfg.net_dns || '';
       syncNetForm();
-      syncOperatorForm();
+      /* 双卡：选网/APN/本机号/黑名单都按当前选中的卡回填 */
+      syncSimUi();
+      loadDeviceFields();
+      loadSelfFields();
+      loadBlkFields();
       if (cfg.admin_phone) $('kAdmin').textContent = cfg.admin_phone;
       /* 保存其它分区（邮件/账号等）时不能把用户正在编辑的通道冲掉 */
       if (!(keepChannels && S.chanDirty)) {
@@ -1431,15 +1631,46 @@ jsQR 1.4.0 — https://github.com/cozmo/jsQR — Apache License 2.0
       p.append('smtpSendTo', $('smtpTo').value);
     }
     if (scope === 'admin') p.append('adminPhone', $('adminPhone').value);
-    if (scope === 'selfphone') p.append('selfPhone', ($('selfPhone').value || '').trim());
-    if (scope === 'blacklist') p.append('numberBlackList', $('blacklist').value);
+    /* 单卡沿用旧顶层字段（清空/回退语义与升级前逐字节一致）；双卡写每卡 sN 字段 */
+    if (scope === 'selfphone') {
+      var sv = ($('selfPhone').value || '').trim();
+      if (dualSim()) p.append('s' + selSim('selfSim', 1) + 'self', sv);
+      else p.append('selfPhone', sv);
+    }
+    if (scope === 'simpin') {
+      p.append('sim1_pin', ($('sim1Pin').value || '').trim());
+      p.append('sim1_pin_clear', $('sim1PinClear').checked ? '1' : '0');
+      p.append('sim2_pin', ($('sim2Pin').value || '').trim());
+      p.append('sim2_pin_clear', $('sim2PinClear').checked ? '1' : '0');
+    }
+    if (scope === 'blacklist') {
+      if (dualSim()) {
+        var bs = selSim('blkSim', 1), blk = $('blacklist').value;
+        p.append('s' + bs + 'blk', blk);
+        if (!blk.trim()) p.append('s' + bs + 'blk_clear', '1');
+      } else {
+        p.append('numberBlackList', $('blacklist').value);
+      }
+    }
+    if (scope === 'label') p.append('s' + devSimVal() + 'label', ($('devLabel').value || '').trim());
     if (scope === 'operator') {
-      p.append('operatorMode', $('operMode').value);
-      p.append('operatorCode', ($('operCode').value || '').trim());
-      p.append('operatorAct', $('operAct').value);
-      p.append('apn', ($('apn').value || '').trim());
-      p.append('apnUser', ($('apnUser').value || '').trim());
-      p.append('apnPass', ($('apnPass').value || '').trim());
+      if (dualSim()) {
+        var ds = devSimVal();
+        p.append('s' + ds + 'opM', $('operMode').value);
+        p.append('s' + ds + 'opC', ($('operCode').value || '').trim());
+        p.append('s' + ds + 'opA', $('operAct').value);
+        p.append('s' + ds + 'apn', ($('apn').value || '').trim());
+        p.append('s' + ds + 'apnU', ($('apnUser').value || '').trim());
+        var dp = ($('apnPass').value || '').trim();
+        if (dp) p.append('s' + ds + 'apnP', dp); /* 空=保持，避免把未回显的密码清掉 */
+      } else {
+        p.append('operatorMode', $('operMode').value);
+        p.append('operatorCode', ($('operCode').value || '').trim());
+        p.append('operatorAct', $('operAct').value);
+        p.append('apn', ($('apn').value || '').trim());
+        p.append('apnUser', ($('apnUser').value || '').trim());
+        p.append('apnPass', ($('apnPass').value || '').trim());
+      }
     }
     if (scope === 'net') {
       p.append('netMode', $('netMode').value);
@@ -1510,6 +1741,7 @@ jsQR 1.4.0 — https://github.com/cozmo/jsQR — Apache License 2.0
       var d = document.createElement('div');
       d.className = 'ev ' + (t.enabled ? 'sms' : '');
       var meta = t.next ? ('下次 ' + fmtTs(t.next)) : '已结束';
+      if (dualSim()) meta = simName(t.sim || 1) + ' · ' + meta;
       if (t.repeat_days > 0) meta += ' · 每 ' + t.repeat_days + ' 天';
       else meta += ' · 单次';
       if (!t.enabled && t.next) meta += ' · 已停用';
@@ -1554,7 +1786,9 @@ jsQR 1.4.0 — https://github.com/cozmo/jsQR — Apache License 2.0
     sel.appendChild(o0);
     sel.value = '';
     syncTaskEsimRow();
-    return apiTimeout('/esim', {}, 30000).then(function(d){
+    var sim = selSim('taskSim', 1);
+    var q = dualSim() ? ('?sim=' + sim) : '';
+    return apiTimeout('/esim' + q, {}, 30000).then(function(d){
       var found = false;
       if (d && d.success && Array.isArray(d.profiles)) {
         d.profiles.forEach(function(p){
@@ -1596,6 +1830,8 @@ jsQR 1.4.0 — https://github.com/cozmo/jsQR — Apache License 2.0
     $('taskRepeat').value = String(t ? (t.repeat_days || 0) : 0);
     $('taskEnabled').checked = t ? !!t.enabled : true;
     $('taskEsimRestore').checked = t ? t.esim_restore !== false : true;
+    fillSimSelect($('taskSim'));
+    $('taskSim').value = t && t.sim ? String(t.sim) : '1';
     syncTaskForm();
     $('taskEditor').style.display = '';
     $('taskEditor').scrollIntoView({ behavior:'smooth', block:'nearest' });
@@ -1608,6 +1844,7 @@ jsQR 1.4.0 — https://github.com/cozmo/jsQR — Apache License 2.0
     p.append('action', 'save');
     p.append('index', $('taskIndex').value || '-1');
     p.append('type', $('taskType').value);
+    p.append('sim', String(selSim('taskSim', 1)));
     p.append('next', String(at));
     p.append('phone', $('taskPhone').value.trim());
     p.append('text', $('taskText').value.trim());
@@ -1637,6 +1874,13 @@ jsQR 1.4.0 — https://github.com/cozmo/jsQR — Apache License 2.0
   }
 
   function save(scope, btn){
+    if (scope === 'simpin') {
+      var pinInputs = [$('sim1Pin'), $('sim2Pin')];
+      for (var pinIdx = 0; pinIdx < pinInputs.length; pinIdx++) {
+        var pv = (pinInputs[pinIdx].value || '').trim();
+        if (pv && !/^[0-9]{4,8}$/.test(pv)) { toast('SIM PIN 必须为 4–8 位数字', 'err'); return; }
+      }
+    }
     if (scope === 'operator' && $('operMode').value === '1') {
       var pcode = ($('operCode').value || '').trim();
       if (!/^[0-9]{5,6}$/.test(pcode)) { toast('手动选网需填写 5~6 位数字 PLMN', 'err'); return; }
@@ -1669,6 +1913,7 @@ jsQR 1.4.0 — https://github.com/cozmo/jsQR — Apache License 2.0
         var okMsg = r.message || '已保存';
         if (scope === 'operator') okMsg = '选网与 APN 已保存，重启设备后生效';
         if (scope === 'net') okMsg = '网络配置已保存，重启设备或重连 WiFi 后生效';
+        if (scope === 'simpin') okMsg = 'SIM PIN 已保存，重启或重新初始化模组后生效';
         toast(okMsg, 'ok');
         /* 保存通道：以设备回读为准并清除未保存标记；保存其它分区：保留正在编辑的通道 */
         loadConfig(scope !== 'push');
@@ -1697,7 +1942,8 @@ jsQR 1.4.0 — https://github.com/cozmo/jsQR — Apache License 2.0
     S.sent.forEach(function(it, i){
       var d = document.createElement('div');
       d.className = 'ev ' + (it.ok ? 'sms' : 'err');
-      d.innerHTML = '<span class="txt"><b>' + esc(it.phone) + '</b> · ' + esc(it.text) + '</span><span class="chip">' + (it.ok ? '成功' : '失败') + '</span>';
+      var tag = dualSim() ? '<span class="chip">' + esc(simName(it.sim || 1)) + '</span>' : '';
+      d.innerHTML = '<span class="txt"><b>' + esc(it.phone) + '</b> · ' + esc(it.text) + '</span>' + tag + '<span class="chip">' + (it.ok ? '成功' : '失败') + '</span>';
       host.appendChild(d);
     });
   }
@@ -1707,7 +1953,8 @@ jsQR 1.4.0 — https://github.com/cozmo/jsQR — Apache License 2.0
     if (!phone) { toast('请填写目标号码', 'err'); return; }
     if (!text) { toast('请填写短信内容', 'err'); return; }
     busy(btn, true); label.textContent = '发送中…'; res.textContent = '正在发送…';
-    api('/sendsms?json=1', { method:'POST', body: 'phone=' + encodeURIComponent(phone) + '&content=' + encodeURIComponent(text) })
+    var sim = selSim('mSim', 1);
+    api('/sendsms?json=1&sim=' + sim, { method:'POST', body: 'phone=' + encodeURIComponent(phone) + '&content=' + encodeURIComponent(text) })
       .then(function(r){
         busy(btn, false); label.textContent = '发送短信';
         var ok = !!(r && r.success);
@@ -1718,7 +1965,7 @@ jsQR 1.4.0 — https://github.com/cozmo/jsQR — Apache License 2.0
         if (ok) {
           S.nums = [phone].concat(S.nums.filter(function(x){ return x !== phone; })).slice(0, 5);
           saveLocal(); renderNums();
-          S.sent.unshift({ phone:phone, text:text.slice(0, 30), ok:true });
+          S.sent.unshift({ phone:phone, text:text.slice(0, 30), ok:true, sim:sim });
           S.sent = S.sent.slice(0, 5); renderHistory();
         }
       })
@@ -1738,14 +1985,14 @@ jsQR 1.4.0 — https://github.com/cozmo/jsQR — Apache License 2.0
       var tip = {
         wifi_restart:['重连 WiFi','会短暂断开，约 5 秒'],
         modem_restart:['软重启模组','约 15 秒无法收发短信'],
-        modem_hardreset:['硬重启模组','断电重启，约 20 秒'],
+        modem_hardreset:['硬重启模组','EN 序列 + CFUN=1,1；若彻底无响应需断电重启'],
         system_restart:['重启设备','整机重启，网页会中断约 30 秒']
       }[name];
       confirmDlg(tip[0], tip[1] + '，确定现在执行？', name === 'wifi_restart' ? '确定重连' : '确定重启', '取消', 'btn danger', 'btn pri').then(function(ok){
         if (!ok) return;
         var url = name === 'system_restart' ? '/system?action=restart'
                 : name === 'wifi_restart' ? '/wifi?action=restart'
-                : '/modem?action=' + (name === 'modem_restart' ? 'restart' : 'hardreset');
+                : '/modem?action=' + (name === 'modem_restart' ? 'restart' : 'hardreset') + '&sim=' + devSimVal();
         busy(btn, true);
         api(url).then(function(r){ busy(btn, false); toast((r && r.message) || '已提交', 'ok'); })
                 .catch(function(){ busy(btn, false); toast('请求失败', 'err'); });
@@ -1760,7 +2007,7 @@ jsQR 1.4.0 — https://github.com/cozmo/jsQR — Apache License 2.0
   function querySignal(btn){
     busy(btn, true);
     $('infoOut').innerHTML = '<span class="empty">查询中…</span>';
-    api('/modem?action=signal').then(function(r){
+    api('/modem?action=signal&sim=' + devSimVal()).then(function(r){
       busy(btn, false);
       if (!r || !r.success) { $('infoOut').innerHTML = '<span class="empty">' + esc((r && r.message) || '查询失败') + '</span>'; return; }
       outBox().innerHTML = '<table class="kv"><tr><td>信号</td><td>' + esc(r.message) + '</td></tr></table>';
@@ -1769,7 +2016,7 @@ jsQR 1.4.0 — https://github.com/cozmo/jsQR — Apache License 2.0
   function queryHtml(type, btn){
     busy(btn, true);
     $('infoOut').innerHTML = '<span class="empty">查询中…</span>';
-    api('/query?type=' + type).then(function(r){
+    api('/query?type=' + type + '&sim=' + devSimVal()).then(function(r){
       busy(btn, false);
       if (!r || !r.success) { $('infoOut').innerHTML = '<span class="empty">' + esc((r && r.message) || '查询失败') + '</span>'; return; }
       outBox().innerHTML = r.message;
@@ -1780,7 +2027,7 @@ jsQR 1.4.0 — https://github.com/cozmo/jsQR — Apache License 2.0
     if (!cmd) { toast('请先输入 AT 指令', 'err'); return; }
     busy(btn, true);
     $('atOut').textContent = '执行中…';
-    api('/at?cmd=' + encodeURIComponent(cmd)).then(function(r){
+    api('/at?cmd=' + encodeURIComponent(cmd) + '&sim=' + devSimVal()).then(function(r){
       busy(btn, false);
       $('atOut').textContent = (r && r.message) || '(空)';
       var arr = [cmd].concat(S.ats.filter(function(x){ return x !== cmd; })).slice(0, 6);
@@ -1806,7 +2053,7 @@ jsQR 1.4.0 — https://github.com/cozmo/jsQR — Apache License 2.0
   }
   function loadFlightState(){
     setFlightUi(false, '读取中…');
-    api('/flight?action=state').then(function(r){
+    api('/flight?action=state&sim=' + devSimVal()).then(function(r){
       if (!r || !r.success) { setFlightUi(false, '读取失败'); return; }
       setFlightUi(r.cfun === 4, r.cfun === 4 ? '已开启' : '已关闭');
     }).catch(function(){ setFlightUi(false, '读取失败'); });
@@ -1814,7 +2061,7 @@ jsQR 1.4.0 — https://github.com/cozmo/jsQR — Apache License 2.0
   function toggleFlight(){
     var target = $('flightSw').checked;
     $('flightState').textContent = '切换中…';
-    api('/flight?action=' + (target ? 'on' : 'off')).then(function(r){
+    api('/flight?action=' + (target ? 'on' : 'off') + '&sim=' + devSimVal()).then(function(r){
       if (!r || !r.success) { toast((r && r.message) || '切换失败', 'err'); loadFlightState(); return; }
       toast(target ? '已开启飞行模式（无法收发短信）' : '已关闭飞行模式', 'ok');
       loadFlightState();
@@ -1826,7 +2073,7 @@ jsQR 1.4.0 — https://github.com/cozmo/jsQR — Apache License 2.0
     var host = ($('keepPingHost').value || '').trim() || 'qq.com';
     $('keepPingOut').innerHTML = '<span class="empty">Ping 中…</span>';
     busy(btn, true);
-    api('/ping?ip=' + encodeURIComponent(host), { method:'POST' }).then(function(r){
+    api('/ping?ip=' + encodeURIComponent(host) + '&sim=' + selSim('keepSim', 1), { method:'POST' }).then(function(r){
       busy(btn, false);
       $('keepPingOut').innerHTML = '<span class="' + (r && r.success ? 'l-ok' : 'l-err') + '">' +
         esc((r && r.message) || '操作失败') + '</span>';
@@ -1844,7 +2091,7 @@ jsQR 1.4.0 — https://github.com/cozmo/jsQR — Apache License 2.0
       if (!ok) return;
       $('keepHttpOut').innerHTML = '<span class="empty">访问中…</span>';
       busy(btn, true);
-      api('/keepalive_http?url=' + encodeURIComponent(url)).then(function(r){
+      api('/keepalive_http?url=' + encodeURIComponent(url) + '&sim=' + selSim('keepSim', 1)).then(function(r){
         busy(btn, false);
         $('keepHttpOut').innerHTML = '<span class="' + (r && r.success ? 'l-ok' : 'l-err') + '">' +
           esc((r && r.message) || '访问失败') + '</span>';
@@ -2031,15 +2278,47 @@ jsQR 1.4.0 — https://github.com/cozmo/jsQR — Apache License 2.0
   }
 
   /* ---------- eSIM ---------- */
-  var ESIM = { data:null, lpa:null, timer:null, loading:false };
+  var ESIM = { data:null, dataSlot:0, lpa:null, timer:null, loading:false, loadingSlot:0,
+               slot:(parseInt(LS.getItem('esimSim') || '0', 10) || 0) };
 
   function esimStateText(st){ return st === 1 ? '使用中' : (st === 0 ? '未启用' : '状态未知'); }
 
-  function renderEsim(d){
+  /* 当前 eSIM 页选中的卡：双卡可切换，单卡固定 1；单卡时 URL 不带 sim，保持旧接口形状 */
+  function esimSlot(){ return dualSim() ? (ESIM.slot >= 1 ? ESIM.slot : (S.sim >= 1 ? S.sim : 1)) : 1; }
+  function esimQuery(){
+    return dualSim() ? ('?sim=' + esimSlot()) : '';
+  }
+  function syncEsimSimUi(){
+    var seg = $('esimSimSeg');
+    if (!seg) return;
+    var dual = dualSim();
+    var n = esimSlot();
+    if (dual && ESIM.slot < 1) ESIM.slot = n;
+    var changed = ESIM.uiDual !== dual || ESIM.uiSlot !== n;
+    ESIM.uiDual = dual;
+    ESIM.uiSlot = n;
+    seg.style.display = dual ? '' : 'none';
+    Array.prototype.forEach.call(seg.querySelectorAll('button'), function(b){
+      var v = parseInt(b.getAttribute('data-esim-sim'), 10) || 1;
+      b.textContent = simName(v);
+      b.classList.toggle('on', v === n);
+    });
+    /* 首次拿到 /status 或 /config 才知道是双卡：若直接刷新在 #esim 上，
+     * 之前的请求可能按单卡发了 slot0，这里按真实卡号补拉一次。 */
+    if (changed && dual && S.page === 'esim' && ESIM.dataSlot !== n) loadEsim();
+  }
+
+  function renderEsim(d, slot){
     ESIM.data = d;
+    ESIM.dataSlot = slot || esimSlot();
+    if ($('esimBusy')) $('esimBusy').style.display = (d && d.busy) ? '' : 'none';
     var eidEl = $('esimEid');
-    if (d && d.eid) {
+    if (d && d.euicc === false) {
+      eidEl.textContent = '该卡不是 eUICC（普通 SIM）';
+    } else if (d && d.eid) {
       eidEl.textContent = 'EID  ' + d.eid;
+    } else if (d && d.message) {
+      eidEl.textContent = d.message; /* 忙/飞行模式/无卡等具体原因优先 */
     } else if (d && d.supported === false) {
       eidEl.textContent = '当前模组或卡片不支持 eSIM 管理';
     } else {
@@ -2085,19 +2364,28 @@ jsQR 1.4.0 — https://github.com/cozmo/jsQR — Apache License 2.0
   }
 
   function loadEsim(retried){
-    if (ESIM.loading) return Promise.resolve();
+    var slot = esimSlot();
+    if (ESIM.loading && ESIM.loadingSlot === slot) return Promise.resolve();
     ESIM.loading = true;
-    if (!retried) $('esimList').innerHTML = '<span class="empty">正在读取 eSIM 配置…</span>';
-    return apiTimeout('/esim', {}, 30000).then(function(d){
-      ESIM.loading = false;
+    ESIM.loadingSlot = slot;
+    if (!retried) {
+      $('esimList').innerHTML = '<span class="empty">正在读取 eSIM 配置…</span>';
+      $('esimEid').textContent = '正在读取…';
+      if ($('esimBusy')) $('esimBusy').style.display = 'none';
+    }
+    return apiTimeout('/esim' + esimQuery(), {}, 30000).then(function(d){
+      if (ESIM.loadingSlot === slot) ESIM.loading = false;
+      if (esimSlot() !== slot) return; /* 读取期间切了卡，丢弃旧结果 */
       if (d && d.success === false) {
-        /* 设备侧明确报错（内存紧张、通道被占用等）时把原因显示出来 */
+        /* 设备侧明确报错（内存紧张、通道被占用、模组正在重启等）时把原因显示出来 */
+        $('esimEid').textContent = d.message || '读取失败';
         $('esimList').innerHTML = '<span class="empty">' + esc(d.message || '读取失败') + '</span>';
         return;
       }
-      renderEsim(d);
+      renderEsim(d, slot);
     }).catch(function(){
-      ESIM.loading = false;
+      if (ESIM.loadingSlot === slot) ESIM.loading = false;
+      if (esimSlot() !== slot) return;
       if (!retried) {
         /* 模组刚重启或页面刚打开时偶发失败，隔一会儿自动重试一次 */
         $('esimList').innerHTML = '<span class="empty">读取失败，正在重试…</span>';
@@ -2118,16 +2406,18 @@ jsQR 1.4.0 — https://github.com/cozmo/jsQR — Apache License 2.0
       toast('当前使用中的配置不能删除，请先切换到其它配置', 'err');
       return;
     }
+    var slot = ESIM.dataSlot || esimSlot();
     confirmDlg('删除 eSIM 配置',
       '将从卡里永久删除「' + ((p && p.name) || id) + '」。删除后只能用运营商的激活码重新下载，无法撤销。当前使用中的配置不允许删除。',
       '确认删除', '取消', 'btn danger', 'btn', id).then(function(ok){
       if (!ok) return;
       busy(btn, true);
-      api('/esim', { method:'POST', body:'action=delete&id=' + encodeURIComponent(id) }).then(function(r){
+      var q = dualSim() ? ('?sim=' + slot) : '';
+      api('/esim' + q, { method:'POST', body:'action=delete&id=' + encodeURIComponent(id) }).then(function(r){
         busy(btn, false);
         if (r && r.success) {
           toast(r.message || '已删除', 'ok');
-          loadEsim();
+          if (esimSlot() === slot) loadEsim();
         } else {
           toast((r && r.message) || '删除失败', 'err');
         }
@@ -2138,7 +2428,7 @@ jsQR 1.4.0 — https://github.com/cozmo/jsQR — Apache License 2.0
     });
   }
 
-  function esimWaitReboot(){
+  function esimWaitReboot(slot){
     var tries = 0;
     if (ESIM.timer) clearInterval(ESIM.timer);
     /* 先等模组真的开始重启，否则会立刻读到旧的 ready 状态 */
@@ -2146,13 +2436,18 @@ jsQR 1.4.0 — https://github.com/cozmo/jsQR — Apache License 2.0
       ESIM.timer = setInterval(function(){
         tries++;
         api('/status').then(function(s){
-          if (s && s.modem_ready) {
+          /* 双卡必须看目标卡自己的 ready；modem_ready 是“任意卡就绪”，
+           * 另一张卡没重启会一直为 true，导致误报切换完成 */
+          var ready = (s && s.sims && s.sims[slot - 1]) ? !!s.sims[slot - 1].ready
+                                                          : !!(s && s.modem_ready);
+          if (ready) {
             clearInterval(ESIM.timer); ESIM.timer = null;
-            toast('模组已重新注册网络', 'ok');
-            loadEsim();
-          } else if (tries > 40) {
+            toast(simName(slot) + ' 已重新注册网络', 'ok');
+            /* 驻网 ready 与 modem_busy 释放几乎同时，稍等一下再读，避免撞到重启窗口 */
+            if (esimSlot() === slot) setTimeout(function(){ if (esimSlot() === slot) loadEsim(); }, 1000);
+          } else if (tries > 50) {
             clearInterval(ESIM.timer); ESIM.timer = null;
-            toast('等待超时，请到「设备」页查看模组状态', 'err');
+            toast(simName(slot) + ' 等待超时，请到「设备」页查看模组状态', 'err');
           }
         }).catch(function(){});
       }, 2000);
@@ -2161,17 +2456,19 @@ jsQR 1.4.0 — https://github.com/cozmo/jsQR — Apache License 2.0
 
   function esimSwitch(id, btn){
     if (!id) return;
+    var slot = ESIM.dataSlot || esimSlot();
     confirmDlg('切换 eSIM 配置',
-      '将启用 ' + id + '，当前生效的配置会被停用（不会删除）。切换后模组会重启并重新注册网络，约 20 秒无法收发短信。',
+      '将启用 ' + id + '，当前生效的配置会被停用（不会删除）。切换后该卡模组会重启并重新注册网络，约 20 秒无法收发短信。',
       '确认切换', '取消', 'btn pri', 'btn').then(function(ok){
       if (!ok) return;
       busy(btn, true);
-      api('/esim', { method:'POST', body:'id=' + encodeURIComponent(id) }).then(function(r){
+      var q = dualSim() ? ('?sim=' + slot) : '';
+      api('/esim' + q, { method:'POST', body:'id=' + encodeURIComponent(id) }).then(function(r){
         busy(btn, false);
         if (r && r.success) {
           toast(r.message || '已切换', 'ok');
           $('esimTip').innerHTML = '<span class="l-ok">' + esc(r.message || '已切换') + '</span>';
-          esimWaitReboot();
+          esimWaitReboot(slot);
         } else {
           toast((r && r.message) || '切换失败', 'err');
           $('esimTip').innerHTML = '<span class="l-err">' + esc((r && r.message) || '切换失败') + '</span>';
@@ -2247,7 +2544,8 @@ jsQR 1.4.0 — https://github.com/cozmo/jsQR — Apache License 2.0
     var host = (S.status && S.status.ip) || location.hostname || '192.168.1.1';
     var code = 'LPA:1$' + lpa.smdp + '$' + lpa.matchingId;
     var cc = ($('esimCc').value || '').trim();
-    return 'python tools/esim_bridge.py --host ' + host +
+    var simArg = dualSim() ? (' --sim ' + esimSlot()) : '';
+    return 'python tools/esim_bridge.py --host ' + host + simArg +
       ' -- lpac profile download -a "' + code + '"' + (cc ? ' -c "' + cc + '"' : '');
   }
 
@@ -2266,6 +2564,16 @@ jsQR 1.4.0 — https://github.com/cozmo/jsQR — Apache License 2.0
 
   function esimBind(){
     $('esimRefresh').addEventListener('click', function(){ loadEsim(); });
+    document.querySelectorAll('#esimSimSeg button').forEach(function(b){
+      b.addEventListener('click', function(){
+        ESIM.slot = parseInt(b.getAttribute('data-esim-sim'), 10) || 1;
+        ESIM.data = null;
+        ESIM.dataSlot = ESIM.slot;
+        LS.setItem('esimSim', String(ESIM.slot));
+        syncEsimSimUi();
+        loadEsim();
+      });
+    });
     $('esimQr').addEventListener('change', function(){
       var f = this.files && this.files[0];
       if (f) esimHandleImage(f);
@@ -2328,6 +2636,8 @@ jsQR 1.4.0 — https://github.com/cozmo/jsQR — Apache License 2.0
   function passes(line){
     if (S.filter !== 'all' && kindOf(line) !== S.filter) return false;
     if (S.search && line.toLowerCase().indexOf(S.search) < 0) return false;
+    /* 顶部选中某张卡时隐藏另一张卡的 [SN] 日志；无卡号的系统日志保留 */
+    if (S.sim && line.indexOf('[S' + (S.sim === 1 ? 2 : 1) + ']') >= 0) return false;
     return true;
   }
   function logRow(line){
@@ -2441,6 +2751,17 @@ jsQR 1.4.0 — https://github.com/cozmo/jsQR — Apache License 2.0
     '保存邮件设置': 'Save email settings',
     '保存黑名单': 'Save blacklist',
     '全部': 'All',
+    '发送卡': 'Send via',
+    '使用卡': 'Use SIM',
+    '配置哪张卡': 'Configure SIM',
+    '显示名（可选）': 'Display name (optional)',
+    '保存显示名': 'Save display name',
+    '留空显示 卡N': 'Leave empty to show SIM N',
+    '按卡配置': 'Per-SIM settings',
+    '该卡不是 eUICC（普通 SIM）': 'This SIM is not an eUICC (regular SIM)',
+    '执行中': 'Running',
+    '选择 eSIM 卡': 'Choose eSIM SIM',
+    'SIM 卡筛选': 'SIM filter',
     '关于': 'About',
     '内容': 'Content',
     '到点自动发送短信 / Ping / 访问网址；设备错过时间（关机、重启）会在时间同步后补执行一次；执行结果推送到所有通道': 'Send SMS / ping / fetch a URL at the given time; if the device missed it (powered off or rebooted) it runs once after time sync; results go to all channels',
@@ -2523,11 +2844,25 @@ jsQR 1.4.0 — https://github.com/cozmo/jsQR — Apache License 2.0
     '激活码': 'Activation code',
     '生成导入命令': 'Generate import command',
     '用于通知文案和自定义模版变量 {self_phone}；留空时每次启动都会尝试 AT+CNUM 自动获取，取不到就保持为空': 'Used in notifications and the {self_phone} template variable; when empty the device tries AT+CNUM on boot and stays blank if that fails',
+    'SIM PIN（按卡）': 'SIM PIN (per SIM)',
+    '只有 SIM 启用了 PIN 时才需要填写：4–8 位数字。留空表示保持不变；已保存的 PIN 不会回显。每次启动每卡最多自动尝试 2 次，PUK 锁定时不会猜测。': 'Only needed when the SIM has PIN enabled: 4–8 digits. Leave blank to keep the saved PIN; saved PINs are never displayed. At most 2 automatic attempts per SIM per boot; PUK lock is never guessed.',
+    'SIM1 PIN': 'SIM1 PIN',
+    'SIM2 PIN': 'SIM2 PIN',
+    '留空保持': 'Leave blank to keep',
+    '清除已保存的 PIN': 'Clear saved PIN',
+    '保存 SIM PIN': 'Save SIM PIN',
+    '保存后需重启设备或重新初始化模组才生效；错误 PIN 最多尝试 2 次，请确认后再保存。': 'Takes effect after reboot or modem re-init; a wrong PIN is tried at most twice, please verify before saving.',
+    '已设置': 'Set',
+    '未设置': 'Not set',
+    'SIM PIN 必须为 4–8 位数字': 'SIM PIN must be 4–8 digits',
+    'SIM PIN 已保存，重启或重新初始化模组后生效': 'SIM PIN saved; takes effect after reboot or modem re-init',
     '目标号码': 'Target number',
     '短信': 'SMS',
     '短信内容': 'Message',
     '短信转发器': 'SMS Forwarder',
     '硬重启模组': 'Hard-reset modem',
+    '硬重启 = EN 复位序列 + AT+CFUN=1,1 兜底。ML307 在运行中拉低 EN 通常无法真正断电，若模组彻底无响应，请手动断电后重新上电。': 'Hard reset = EN pulse + AT+CFUN=1,1 fallback. On ML307, pulling EN low while running usually cannot cut power; if the modem is completely unresponsive, power-cycle it manually.',
+    'EN 序列 + CFUN=1,1；若彻底无响应需断电重启': 'EN pulse + CFUN=1,1; power-cycle manually if it is unresponsive',
     '确定': 'OK',
     '确认': 'Confirm',
     '确认码（可选）': 'Confirmation code (optional)',
@@ -2929,6 +3264,12 @@ jsQR 1.4.0 — https://github.com/cozmo/jsQR — Apache License 2.0
     $('atRun').addEventListener('click', function(){ runAt(this); });
     $('atPick').addEventListener('change', function(){ if (this.value) $('atCmd').value = this.value; });
     $('flightSw').addEventListener('change', toggleFlight);
+    document.querySelectorAll('#simSeg button').forEach(function(b){
+      b.addEventListener('click', function(){ applySimScope(parseInt(b.getAttribute('data-sim'), 10) || 0); });
+    });
+    $('devSim').addEventListener('change', function(){ loadDeviceFields(); loadFlightState(); });
+    $('selfSim').addEventListener('change', loadSelfFields);
+    $('blkSim').addEventListener('change', loadBlkFields);
     $('operMode').addEventListener('change', syncOperatorForm);
     $('netMode').addEventListener('change', syncNetForm);
     $('mailEnable').addEventListener('change', syncMailForm);
@@ -2936,6 +3277,7 @@ jsQR 1.4.0 — https://github.com/cozmo/jsQR — Apache License 2.0
     $('taskAdd').addEventListener('click', function(){ openTaskEditor(-1); });
     $('taskCancelBtn').addEventListener('click', function(){ $('taskEditor').style.display = 'none'; });
     $('taskType').addEventListener('change', syncTaskForm);
+    $('taskSim').addEventListener('change', function(){ loadTaskEsimOptions($('taskEsim').value); });
     $('taskEsim').addEventListener('change', syncTaskEsimRow);
     $('taskSaveBtn').addEventListener('click', function(){ saveTask(this); });
     $('keepPingBtn').addEventListener('click', function(){ keepPing(this); });

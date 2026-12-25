@@ -12,6 +12,7 @@
 #include "freertos/task.h"
 #include "notify/email.h"
 #include "notify/push.h"
+#include "sdkconfig.h"
 
 #define NOTIFY_QUEUE_DEPTH 4
 #define NOTIFY_SUBJECT_MAX 200
@@ -21,6 +22,7 @@
 #define NOTIFY_MESSAGE_MAX 1600
 
 typedef struct {
+    int slot; /* 短信来源卡；-1=系统通知/邮件 */
     bool do_email;
     bool do_push;
     bool is_notice; /* true=系统通知（title+body），false=短信（sender+message） */
@@ -50,8 +52,8 @@ static void notify_worker(void *arg)
             continue;
         }
         if (job->do_push) {
-            push_send_all_filtered(job->sender, job->message, job->timestamp, job->is_notice,
-                                   job->filter);
+            push_send_all_filtered(job->slot, job->sender, job->message, job->timestamp,
+                                   job->is_notice, job->filter);
         }
         if (job->do_email) {
             email_send(job->subject, job->body);
@@ -83,7 +85,28 @@ static void enqueue(notify_job_t *job)
     }
 }
 
-void notify_sms(const char *sender, const char *message, const char *timestamp)
+/* 双卡 profile：来源卡标签优先用用户配置的名称，为空回退“卡N”。
+ * 单卡 profile 不读配置、tag 保持空串，内容与旧版逐字节一致。 */
+static void slot_tag(int slot, char *tag, size_t cap)
+{
+    tag[0] = '\0';
+#if CONFIG_SMSF_BOARD_DUAL_ML307A
+    if (slot >= 0) {
+        char label[sizeof(((modem_cfg_t *)0)->label)];
+        config_lock();
+        config_modem_label(slot, label, sizeof(label));
+        config_unlock();
+        if (label[0]) {
+            snprintf(tag, cap, "[%s] ", label);
+        }
+    }
+#else
+    (void)slot;
+    (void)cap;
+#endif
+}
+
+void notify_sms(int slot, const char *sender, const char *message, const char *timestamp)
 {
     app_config_t *cfg = config_lock();
     bool do_email = config_mail_active(cfg);
@@ -103,14 +126,20 @@ void notify_sms(const char *sender, const char *message, const char *timestamp)
         log_line("通知内存不足，丢弃");
         return;
     }
+    job->slot = slot;
     job->do_email = do_email;
     job->do_push = do_push;
+
+    /* 双卡 profile 在邮件主题/正文与推送正文前加卡号；单卡 profile tag 为空，
+     * 拼出的字符串与旧版逐字节一致。label 可配留 P4。 */
+    char tag[32];
+    slot_tag(slot, tag, sizeof(tag));
     snprintf(job->sender, sizeof(job->sender), "%s", sender);
     snprintf(job->timestamp, sizeof(job->timestamp), "%s", timestamp);
-    snprintf(job->message, sizeof(job->message), "%s", message);
-    snprintf(job->subject, sizeof(job->subject), "短信%.40s,%.150s", sender, message);
-    snprintf(job->body, sizeof(job->body), "来自：%.40s，时间：%.24s，内容：%.1900s", sender,
-             timestamp, message);
+    snprintf(job->message, sizeof(job->message), "%s%s", tag, message);
+    snprintf(job->subject, sizeof(job->subject), "%s短信%.40s,%.150s", tag, sender, message);
+    snprintf(job->body, sizeof(job->body), "%s来自：%.40s，时间：%.24s，内容：%.1900s", tag,
+             sender, timestamp, message);
     enqueue(job);
     free(job);
 }
@@ -125,7 +154,7 @@ static bool channel_matches(const push_channel_t *ch, push_time_filter_t filter)
     return filter == PUSH_FILTER_TIME_DEPENDENT ? needs_time : !needs_time;
 }
 
-void notify_system_ex(const char *title, const char *body, push_time_filter_t filter)
+void notify_system_ex(int slot, const char *title, const char *body, push_time_filter_t filter)
 {
     app_config_t *cfg = config_lock();
     /* 加签通知单独发的那一份不能再带邮件，否则一封邮件会收到两次 */
@@ -147,14 +176,20 @@ void notify_system_ex(const char *title, const char *body, push_time_filter_t fi
         log_line("通知内存不足，丢弃");
         return;
     }
+    job->slot = slot;
     job->do_email = do_email;
     job->do_push = do_push;
     job->is_notice = true;
     job->filter = filter;
-    snprintf(job->sender, sizeof(job->sender), "%s", title);
-    snprintf(job->subject, sizeof(job->subject), "%s", title);
-    snprintf(job->body, sizeof(job->body), "%s", body);
-    snprintf(job->message, sizeof(job->message), "%s", body);
+
+    /* slot>=0 表示与具体卡相关（如 RESETPASS 结果）：双卡时同样加 [卡N]；
+     * 系统级通知传 -1，保持无标签。单卡 tag 为空，内容逐字节不变（F23）。 */
+    char tag[32];
+    slot_tag(slot, tag, sizeof(tag));
+    snprintf(job->sender, sizeof(job->sender), "%s%s", tag, title);
+    snprintf(job->subject, sizeof(job->subject), "%s%s", tag, title);
+    snprintf(job->body, sizeof(job->body), "%s%s", tag, body);
+    snprintf(job->message, sizeof(job->message), "%s%s", tag, body);
 
     time_t now = time(NULL);
     struct tm tm_local;
@@ -167,10 +202,10 @@ void notify_system_ex(const char *title, const char *body, push_time_filter_t fi
 
 void notify_system(const char *title, const char *body)
 {
-    notify_system_ex(title, body, PUSH_FILTER_ALL);
+    notify_system_ex(-1, title, body, PUSH_FILTER_ALL);
 }
 
-void notify_email(const char *subject, const char *body)
+void notify_email(int slot, const char *subject, const char *body)
 {
     app_config_t *cfg = config_lock();
     bool do_email = config_mail_active(cfg);
@@ -184,9 +219,13 @@ void notify_email(const char *subject, const char *body)
     if (!job) {
         return;
     }
+    job->slot = slot;
     job->do_email = true;
-    snprintf(job->subject, sizeof(job->subject), "%s", subject);
-    snprintf(job->body, sizeof(job->body), "%s", body);
+    /* 管理员命令结果等也按来源卡加前缀（双卡）；单卡 tag 为空，内容逐字节不变。 */
+    char tag[32];
+    slot_tag(slot, tag, sizeof(tag));
+    snprintf(job->subject, sizeof(job->subject), "%s%s", tag, subject);
+    snprintf(job->body, sizeof(job->body), "%s%s", tag, body);
     enqueue(job);
     free(job);
 }

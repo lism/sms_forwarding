@@ -10,17 +10,27 @@
 #pragma once
 
 #include "modem/pdu.h"
+#include "sdkconfig.h"
 
-/* 一条长短信最多缓存的段数。3GPP 允许到 255，但真实网关极少超过 10 段；
- * 16 段约等于 1072 个 UCS2 字符 / 2448 个 GSM7 字符，足够覆盖正常长短信。
- * 每段预留 384B、5 个并发组，静态占用约 16×384×5 ≈ 30KB。段数再往上加，
- * 静态内存要同步涨，按需调整这一个宏即可。 */
+/* 长短信池容量（静态数组，每个 concat_group_t 约 6KB）：
+ *  - 单卡：16 段 × 5 组（与历史版本一致，约 30KB）；
+ *  - 双卡：12 段 × 4 组，为 TLS 腾出约 12KB 静态 DRAM（32KB→19KB 级）。
+ * 3GPP 允许 255 段，真实网关极少超过 10 段；12 段约 804 个 UCS2 字符，
+ * 覆盖正常长短信。total 可上调语义与 (slot, ref, sender) 分组键不变。 */
+#if CONFIG_SMSF_BOARD_DUAL_ML307A
+#define SMS_CONCAT_MAX_PARTS 12
+#define SMS_CONCAT_MAX_GROUPS 4
+#else
 #define SMS_CONCAT_MAX_PARTS 16
 #define SMS_CONCAT_MAX_GROUPS 5
+#endif
 #define SMS_CONCAT_TIMEOUT_MS 30000
 
-typedef void (*sms_complete_cb_t)(const char *sender, const char *text, const char *timestamp);
+typedef void (*sms_complete_cb_t)(int slot, const char *sender, const char *text,
+                                  const char *timestamp);
 
 void sms_assembler_init(sms_complete_cb_t cb);
-void sms_assembler_feed(const sms_deliver_t *msg);
-void sms_assembler_reset(void);
+/** 喂入一条短信；slot 用于长短信分组隔离（P1b 起同 ref+sender 的两卡短信不会串组）。 */
+void sms_assembler_feed(int slot, const sms_deliver_t *msg);
+/** 清空该 slot 未完成的长短信组（模组复位/重新初始化时调用）。 */
+void sms_assembler_reset(int slot);

@@ -17,6 +17,9 @@
     python tools/esim_bridge.py --host 192.168.1.202 -- \
         lpac profile download -a "LPA:1$rsp.truphone.com$QR-G-5C-1LS-1W1Z9P7"
 
+    # 双卡设备指定操作卡 2（默认 1）
+    python tools/esim_bridge.py --host 192.168.1.202 --sim 2 -- lpac chip info
+
 依赖：Python 3.8+（只用标准库）、lpac（https://github.com/estkme-group/lpac/releases）。
 lpac 以独立进程运行，本脚本与固件都不包含 lpac 的代码。
 """
@@ -39,8 +42,8 @@ def log(msg):
 
 
 class Device(object):
-    def __init__(self, host, port, user, password, timeout):
-        self.base = "http://%s:%d/esim/apdu" % (host, port)
+    def __init__(self, host, port, user, password, timeout, sim):
+        self.base = "http://%s:%d/esim/apdu?sim=%d" % (host, port, sim)
         self.auth = base64.b64encode(("%s:%s" % (user, password)).encode("utf-8")).decode("ascii")
         self.timeout = timeout
         self.count = 0
@@ -61,6 +64,8 @@ def main():
     ap.add_argument("--user", default="admin")
     ap.add_argument("--password", default="admin123")
     ap.add_argument("--timeout", type=int, default=60, help="单条 APDU 的 HTTP 超时（秒）")
+    ap.add_argument("--sim", type=int, default=1, choices=(1, 2),
+                    help="操作哪张卡：1=卡1（默认）/ 2=卡2；单卡设备保持 1")
     ap.add_argument("--lpac", default=None, help="lpac 可执行文件路径（默认从 PATH 找）")
     ap.add_argument("cmd", nargs=argparse.REMAINDER, help="-- 之后的 lpac 命令")
     args = ap.parse_args()
@@ -77,12 +82,12 @@ def main():
         log("找不到 %s，请先安装 lpac 或用 --lpac 指定路径" % cmd[0])
         return 2
 
-    dev = Device(args.host, args.port, args.user, args.password, args.timeout)
+    dev = Device(args.host, args.port, args.user, args.password, args.timeout, args.sim)
 
     env = dict(os.environ)
     env["LPAC_APDU"] = "stdio"  # 固定用 stdio 后端，由本脚本转成 HTTP
 
-    log("→ 设备 %s" % args.host)
+    log("→ 设备 %s（SIM%d）" % (args.host, args.sim))
     log("→ 命令 %s" % " ".join(cmd))
 
     try:

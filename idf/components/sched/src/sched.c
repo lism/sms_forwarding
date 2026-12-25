@@ -6,6 +6,8 @@
 
 #include <nvs.h>
 
+#include "core/config.h"
+#include "core/health.h"
 #include "core/log.h"
 #include "esim/esim.h"
 #include "freertos/FreeRTOS.h"
@@ -130,6 +132,18 @@ static void load_tasks(void)
         v64 = 0;
         nvs_get_i64(h, key, &v64);
         t->last = v64;
+        /* P4b：旧任务没有 slot 键，回退到旧固件实际驱动的卡（双卡=卡2/单卡=卡1）；
+         * 值越界（降级为单卡 profile 等）同样落到该槽，避免越界访问。 */
+        snprintf(key, sizeof(key), "t%dsim", i);
+        v8 = (uint8_t)config_modem_legacy_slot();
+        nvs_get_u8(h, key, &v8);
+        if (v8 >= modem_slot_count()) {
+            v8 = (uint8_t)config_modem_legacy_slot();
+        }
+        if (v8 >= modem_slot_count()) {
+            v8 = 0;
+        }
+        t->slot = v8;
         s_count = i + 1;
     }
     nvs_close(h);
@@ -169,6 +183,8 @@ static void persist_locked(void)
         nvs_set_i32(h, key, t->repeat_days);
         snprintf(key, sizeof(key), "t%dla", i);
         nvs_set_i64(h, key, t->last);
+        snprintf(key, sizeof(key), "t%dsim", i);
+        nvs_set_u8(h, key, t->slot);
     }
     nvs_commit(h);
     nvs_close(h);
@@ -234,25 +250,25 @@ bool sched_task_delete(int index)
 }
 
 /* ---- 执行 ---- */
-static bool run_once(const sched_task_t *t, char *detail, size_t cap)
+static bool run_once(int slot, const sched_task_t *t, char *detail, size_t cap)
 {
     switch (t->type) {
     case SCHED_TYPE_SMS: {
-        bool ok = modem_send_sms(t->phone, t->text, 30000);
+        bool ok = modem_send_sms(slot, t->phone, t->text, 30000);
         snprintf(detail, cap, "发送短信到 %s：%s", t->phone, ok ? "成功" : "失败");
         return ok;
     }
     case SCHED_TYPE_PING: {
         const char *host = t->host[0] ? t->host : "qq.com";
         modem_ping_result_t r = {0};
-        bool ok = modem_ping_ip(host, &r, 25000);
+        bool ok = modem_ping_ip(slot, host, &r, 25000);
         snprintf(detail, cap, "Ping %s：%s", host,
                  r.detail[0] ? r.detail : (ok ? "成功" : "失败"));
         return ok;
     }
     case SCHED_TYPE_HTTP: {
         modem_http_result_t r = {0};
-        bool ok = modem_http_get(t->url, &r, 45000);
+        bool ok = modem_http_get(slot, t->url, &r, 45000);
         snprintf(detail, cap, "访问 %s：%s", t->url,
                  r.detail[0] ? r.detail : (ok ? "成功" : "失败"));
         return ok;
@@ -266,43 +282,43 @@ static bool run_once(const sched_task_t *t, char *detail, size_t cap)
 /* ---- eSIM 切卡执行 ---- */
 
 /* 等模组重新驻网；软重启内部已等过一轮，这里给漫游卡留足附着时间 */
-static bool wait_modem_ready(int timeout_s)
+static bool wait_modem_ready(int slot, int timeout_s)
 {
     for (int waited = 0; waited < timeout_s; waited += 5) {
-        modem_busy_kick(); /* 独占窗口心跳：等再久也不被守护误判卡死 */
-        if (modem_ready()) {
+        modem_busy_kick(slot); /* 独占窗口心跳：等再久也不被守护误判卡死 */
+        if (modem_ready(slot)) {
             return true;
         }
         vTaskDelay(pdMS_TO_TICKS(5000));
     }
-    return modem_ready();
+    return modem_ready(slot);
 }
 
 /* 最近一次 esim_switch_to 的失败原因：启用失败取 esim_last_error()，
  * 驻网超时由本文件写明（esim_last_error() 在该路径下只是泛化的「未知错误」） */
 static char s_switch_why[128];
 
-static const char *switch_why(void)
+static const char *switch_why(int slot)
 {
-    return s_switch_why[0] ? s_switch_why : esim_last_error();
+    return s_switch_why[0] ? s_switch_why : esim_last_error(slot);
 }
 
 /* 切换到指定 profile 并软重启模组等驻网；失败原因用 switch_why() 取 */
-static bool esim_switch_to(const char *iccid)
+static bool esim_switch_to(int slot, const char *iccid)
 {
     s_switch_why[0] = '\0';
     int ecc = -1;
-    esim_err_t e = esim_enable_profile(iccid, true, &ecc);
+    esim_err_t e = esim_enable_profile(slot, iccid, true, &ecc);
     if (e == ESIM_ERR_CARD && ecc == 5) {
         log_line("eSIM 切换返回 CAT busy，改为不带刷新重试");
-        e = esim_enable_profile(iccid, false, &ecc);
+        e = esim_enable_profile(slot, iccid, false, &ecc);
     }
     if (e != ESIM_OK) {
-        snprintf(s_switch_why, sizeof(s_switch_why), "%s", esim_last_error());
+        snprintf(s_switch_why, sizeof(s_switch_why), "%s", esim_last_error(slot));
         return false;
     }
-    modem_soft_reset(90000);
-    if (!wait_modem_ready(SCHED_ESIM_REG_WAIT_S)) {
+    modem_soft_reset(slot, 90000);
+    if (!wait_modem_ready(slot, SCHED_ESIM_REG_WAIT_S)) {
         snprintf(s_switch_why, sizeof(s_switch_why), "切换后驻网超时（%d 秒内未注册）",
                  SCHED_ESIM_REG_WAIT_S);
         return false;
@@ -320,8 +336,9 @@ static bool esim_switch_to(const char *iccid)
  */
 static int run_task(const sched_task_t *t, char *detail, size_t cap)
 {
+    const int slot = t->slot;
     if (!t->esim_iccid[0]) {
-        return run_once(t, detail, cap) ? 1 : 0;
+        return run_once(slot, t, detail, cap) ? 1 : 0;
     }
 
     esim_profile_t *list = calloc(ESIM_MAX_PROFILES, sizeof(*list));
@@ -332,10 +349,10 @@ static int run_task(const sched_task_t *t, char *detail, size_t cap)
     }
     char eid[40] = {0};
     int count = -1;
-    esim_read_all(eid, sizeof(eid), list, ESIM_MAX_PROFILES, &count);
+    esim_read_all(slot, eid, sizeof(eid), list, ESIM_MAX_PROFILES, &count);
     if (count < 0) {
         snprintf(detail, cap, "读取 eSIM 配置失败：%s，已中止（未在任何卡上执行）",
-                 esim_last_error());
+                 esim_last_error(slot));
         free(list);
         return -1;
     }
@@ -366,26 +383,37 @@ static int run_task(const sched_task_t *t, char *detail, size_t cap)
 
     bool switched = false;
     bool busy_held = false;
+    bool txn_held = false;
     if (!target_active) {
         log_line("定时任务：切换 eSIM 到「%s」（%s）后执行保号", target_name, t->esim_iccid);
+        /* 锁序固定：先全局 eSIM 事务锁，再本槽 modem_busy（见 esim.c 头注释）。
+         * 事务锁覆盖切卡与随后的切回，另一张卡的 eSIM 操作会被礼貌拒绝；
+         * 短信/Ping/HTTP 等非 eSIM 路径不受影响。 */
+        if (!esim_txn_begin()) {
+            snprintf(detail, cap, "另一个 eSIM 事务正在进行（eSIM 正忙），本轮跳过（未在任何卡上执行）");
+            return -1;
+        }
+        txn_held = true;
         /* 切卡全程（含切回）自管模组复位与驻网等待：请网络守护暂停自愈，
          * 避免它在切卡窗口里升级到软/硬重启与本流程互踩（真机实测教训）。
          * 用 try_begin 与 Web 手动切换互斥：同一时刻只允许一个切卡流程，
          * 已有流程在跑就跳过本轮（按偶发中止走短重试）。 */
-        if (!modem_busy_try_begin()) {
+        if (!modem_busy_try_begin(slot)) {
+            esim_txn_end();
             snprintf(detail, cap, "另一个切卡流程正在进行，本轮跳过（未在任何卡上执行）");
             return -1;
         }
         busy_held = true;
-        if (!esim_switch_to(t->esim_iccid)) {
+        if (!esim_switch_to(slot, t->esim_iccid)) {
             char why[128];
-            snprintf(why, sizeof(why), "%s", switch_why());
+            snprintf(why, sizeof(why), "%s", switch_why(slot));
             /* 切换/驻网失败时尽力切回原卡，避免设备停在一张没驻网的卡上收不到短信 */
             if (orig_iccid[0] && strcmp(orig_iccid, t->esim_iccid) != 0) {
                 log_line("定时任务：切卡失败，尝试切回原卡「%s」", orig_name);
-                esim_switch_to(orig_iccid);
+                esim_switch_to(slot, orig_iccid);
             }
-            modem_busy_end();
+            modem_busy_end(slot);
+            esim_txn_end();
             snprintf(detail, cap, "切换到目标 eSIM「%s」失败：%s，已中止（未在错的卡上执行）",
                      target_name, why[0] ? why : "驻网超时");
             return -1;
@@ -396,27 +424,27 @@ static int run_task(const sched_task_t *t, char *detail, size_t cap)
     }
 
     char action[240] = {0};
-    modem_busy_kick(); /* 动作本身有界（短信/Ping/HTTP 各自超时 <120 秒），前后各续一次心跳 */
-    bool ok = run_once(t, action, sizeof(action));
-    modem_busy_kick();
+    modem_busy_kick(slot); /* 动作本身有界（短信/Ping/HTTP 各自超时 <120 秒），前后各续一次心跳 */
+    bool ok = run_once(slot, t, action, sizeof(action));
+    modem_busy_kick(slot);
 
     char tail[200] = {0};
     if (switched && t->esim_restore) {
         if (orig_iccid[0]) {
-            bool restored = esim_switch_to(orig_iccid);
+            bool restored = esim_switch_to(slot, orig_iccid);
             if (!restored) {
                 /* 切回失败后果最重（设备停在保号卡上收不到原卡短信），多给一次机会 */
                 log_line("定时任务：切回原卡「%s」失败，15 秒后重试一次：%s",
-                         orig_name, switch_why());
+                         orig_name, switch_why(slot));
                 vTaskDelay(pdMS_TO_TICKS(15000));
-                restored = esim_switch_to(orig_iccid);
+                restored = esim_switch_to(slot, orig_iccid);
             }
             if (restored) {
                 snprintf(tail, sizeof(tail), "；已切回原卡「%s」", orig_name);
             } else {
                 snprintf(tail, sizeof(tail), "；警告：切回原卡「%s」失败，请到 eSIM 页手动切回",
                          orig_name);
-                log_line("定时任务：切回原卡「%s」重试后仍失败：%s", orig_name, switch_why());
+                log_line("定时任务：切回原卡「%s」重试后仍失败：%s", orig_name, switch_why(slot));
             }
         } else {
             snprintf(tail, sizeof(tail), "；警告：执行前没有启用的配置，未能切回");
@@ -426,7 +454,10 @@ static int run_task(const sched_task_t *t, char *detail, size_t cap)
     }
     snprintf(detail, cap, "eSIM「%s」：%s%s", target_name, action, tail);
     if (busy_held) {
-        modem_busy_end();
+        modem_busy_end(slot);
+    }
+    if (txn_held) {
+        esim_txn_end();
     }
     return ok ? 1 : 0;
 }
@@ -438,6 +469,10 @@ static void sched_loop(void *arg)
 
     while (1) {
         vTaskDelay(pdMS_TO_TICKS(SCHED_POLL_MS));
+
+        /* 用现有 20 秒调度循环驱动 [HEALTH]（内部只每 30 分钟真正执行一次），
+         * 不额外创建任务/栈；eSIM 长流程期间会顺延到下一轮。 */
+        health_tick();
 
         time_t now = time(NULL);
         if (now < 1600000000) {
@@ -464,7 +499,7 @@ static void sched_loop(void *arg)
             log_line("定时任务 #%d 到期（计划 %s，已超时 %d 分钟）%s", i + 1, due, late_min,
                      late_min >= 3 ? "，补执行" : "");
 
-            if (!modem_ready()) {
+            if (!modem_ready(t.slot)) {
                 log_line("模组未就绪，任务 #%d 保持待执行，稍后再试", i + 1);
                 continue;
             }
@@ -477,7 +512,7 @@ static void sched_loop(void *arg)
                  * 带切卡的任务动作已在目标卡上执行过，失败也不在此盲重试 */
                 log_line("任务 #%d 失败，%d 秒后重试一次", i + 1, SCHED_RETRY_GAP_MS / 1000);
                 vTaskDelay(pdMS_TO_TICKS(SCHED_RETRY_GAP_MS));
-                ok = run_once(&t, detail, sizeof(detail));
+                ok = run_once(t.slot, &t, detail, sizeof(detail));
             }
 
             log_line("定时任务 #%d 执行后栈最低剩余水位：%u 字节", i + 1,
@@ -494,7 +529,7 @@ static void sched_loop(void *arg)
              * 当作已被用户改动，整段排期回写跳过。只改号码/内容等执行参数的编辑
              * 不动这几个字段，回写照常，且不会覆盖用户的新参数。 */
             if (i >= s_count || s_tasks[i].next != t.next || s_tasks[i].type != t.type ||
-                s_tasks[i].repeat_days != t.repeat_days ||
+                s_tasks[i].slot != t.slot || s_tasks[i].repeat_days != t.repeat_days ||
                 strcmp(s_tasks[i].esim_iccid, t.esim_iccid) != 0) {
                 stale = true;
             } else {

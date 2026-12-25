@@ -47,7 +47,7 @@ HTTP 服务本身不受影响，页面还能正常打开和刷新。
 | `webUser` / `webPass` | 管理账号（留空恢复默认 `admin/admin123`） |
 | `mailEnabled` | 邮件通道开关：`on`/`off`（不传则保持原值） |
 | `smtpServer` / `smtpPort` / `smtpUser` / `smtpPass` / `smtpSendTo` | 邮件通知 |
-| `adminPhone` | 管理员号码（可下发 `SMS:`/`RESET`/`RESETPASS` 命令） |
+| `adminPhone` | 管理员号码（可下发 `SMS:`/`RESET`/`RESETPASS` 命令；双卡 `RESET` 会依次硬复位每张卡后再整机重启） |
 | `selfPhone` | 本机（SIM 卡）号码，用于通知文案与 `{self_phone}` 模版变量；留空则每次启动尝试 `AT+CNUM` 自动获取 |
 | `numberBlackList` | 号码黑名单，换行分隔 |
 | `operatorMode` | 选网模式：0=自动（默认）/ 1=手动 |
@@ -76,7 +76,30 @@ HTTP 服务本身不受影响，页面还能正常打开和刷新。
 模组字段来自网络守护的最近一次检测（每 60 秒）：
 `net_stat`（0 未注册未搜索 / 1 已注册本地 / 2 搜索中 / 3 被拒绝 / 4 未知 / 5 漫游 / -1 查询失败）、
 `net_csq`（0..31，99 无信号，-1 未知）、`net_sim`（CPIN 是否 READY）。
-`modem_ready` 已是「初始化完成 + 当前注册正常」，掉线自愈期间为 `false`。
+`modem_ready` 已是「初始化完成 + 当前注册正常」，掉线自愈期间为 `false`；双卡时表示**任意一张卡**就绪，
+旧的 `net_*` / `self_phone` / `model` 字段语义固定为 slot0（卡1）。
+另含 `sims` 数组（单卡时长度 1）：`slot`（0/1）、`sim`（1/2）、`label`（可空，前端回退「卡N」）、
+`present`（初始化流程是否结束）、`ready`、`stat` / `csq` / `sim_ready`、`model`、`self_phone`。
+
+### GET /health
+
+稳定性巡检接口（需 Basic 认证，JSON；不触发 AT、不写 NVS，仅读快照）：
+
+```json
+{"success":true,"uptime_s":1234,"reset_reason":"power_on","reset_code":1,
+ "boot_count":7,"version":"20261225.0653","profile":"dual",
+ "heap_free":53216,"heap_min":41000,"heap_largest":38912,
+ "tasks":{"at_rd0":1420,"at_rd1":1388,"modem0":4100,"modem1":4050,
+          "netmon0":2600,"netmon1":2580,"httpd":3000,"notify":5000,
+          "forwarder":3800,"main":900}}
+```
+
+- `reset_reason` 是 `esp_reset_reason()` 的文本，`reset_code` 是同一枚举的原码；
+- `boot_count` 持久化在 NVS `sms_state` / `bootCount`，每次启动 +1；
+- `tasks` 只列实际存在的关键任务，值是 FreeRTOS `StackType_t` **字数**（C3 为 4 字节/字）；
+- 单卡 profile 同样可用，数组/对象自然少掉 slot1 的任务；
+- 每 30 分钟另有一条 `[HEALTH] heap free=... | task ...` 日志；soak 脚本见
+  `tools/soak_poll.ps1`（默认 72h、60 秒，CSV 追加，uptime 回退记 REBOOT）。
 
 ### GET /config
 
@@ -86,6 +109,11 @@ HTTP 服务本身不受影响，页面还能正常打开和刷新。
 和 APN 字段 `apn` / `apn_user` / `apn_pass`（`apn` 留空表示由模组按 SIM 自动选择）。
 网络字段 `net_static`（false=DHCP）、`net_ip` / `net_gw` / `net_mask` / `net_dns`。
 密码等敏感字段也在其中，接口本身受 Basic 认证保护。
+
+顶层选网/APN/本机号/黑名单字段仍表示 slot0；每卡配置另以 `modems` 数组返回：
+`slot`、`label`、`self_phone`、`operator_mode` / `operator_act` / `operator_code`、`apn` / `apn_user`、
+`apn_set`（是否填过 APN）、`blacklist` / `blacklist_set`。`apn_pass` 不回显；双卡保存时 APN 密码留空
+不提交（保持原值），单卡沿用旧顶层 `apn_pass` 字段（页面会预填）。
 
 通道对象字段固定为 `enabled` / `type` / `name` / `url` / `key1` / `key2` / **`custom_body`**：
 
@@ -110,6 +138,7 @@ HTTP 服务本身不受影响，页面还能正常打开和刷新。
 |---|---|
 | `phone` | 目标号码 |
 | `content` | 内容（UTF-8） |
+| `sim` | 可选，1=卡1 / 2=卡2，缺省 1（slot0）；越界返回 HTTP 400 |
 
 加 `?json=1` 时返回 JSON（`{"success":..,"message":..}`），否则返回 HTML 结果页。
 
@@ -125,7 +154,8 @@ HTTP 服务本身不受影响，页面还能正常打开和刷新。
 | `network` | 注册状态 / 运营商 / 数据连接 / APN |
 | `wifi` | SSID / RSSI / IP / 网关 / 掩码 / DNS / MAC / BSSID / 信道 |
 
-`message` 字段为可直接插入页面的 HTML 表格片段。
+`message` 字段为可直接插入页面的 HTML 表格片段。`sim=1|2` 指定查询哪张卡（缺省 1）；
+`wifi` 类型与卡无关。
 
 ## 模组控制
 
@@ -134,7 +164,10 @@ HTTP 服务本身不受影响，页面还能正常打开和刷新。
 | GET | `/at?cmd=…` | 执行任意 AT 指令，返回原始应答（最长 4KB） |
 | GET | `/flight?action=query|toggle|on|off` | 飞行模式（AT+CFUN） |
 | GET | `/modem?action=signal|operator|imei` | 信号/运营商/序列号 |
-| GET | `/modem?action=restart|hardreset` | 软重启（CFUN=1,1）/ 硬重启（EN 断电），立即返回，后台执行 |
+| GET | `/modem?action=restart|hardreset` | 软重启（CFUN=1,1）/ 硬重启（EN 复位序列 + 探活 + CFUN=1,1 兜底；ML307 运行中 EN 可能无法真正断电，彻底无响应时需手动断电），立即返回，后台执行 |
+
+以上接口都接受 `sim=1|2`（缺省 1，越界 400）选择目标卡；`/flight?action=state`、`/ping`、
+`/keepalive_http`、`/modem?action=restart|hardreset` 同样按卡执行。系统重启 `/system` 与 WiFi 重连不受此参数影响。
 
 > AT 指令里的 `+` 在 URL 中必须写成 `%2B`（或使用 `encodeURIComponent`）。
 
@@ -192,7 +225,9 @@ cfun=1 全功能、cfun=4 飞行模式（射频关闭）。
 
 ## 动态推送通道
 
-模板与载荷里的本机号码：自定义模板（type=7）支持 `{sender}` `{message}` `{timestamp}` `{self_phone}`；
+模板与载荷里的本机号码：自定义模板（type=7）支持 `{sender}` `{message}` `{timestamp}` `{self_phone}`，
+双卡另支持 `{sim_slot}`（1/2）与 `{sim_label}`（卡显示名，未配置时为「卡N」）；本机号码按短信来源卡取，
+系统通知（无来源卡）用 slot0/全局镜像。
 POST JSON 载荷多一个 `self_phone` 字段，GET 多一个 `self_phone` 查询参数，
 Bark 的 body 与钉钉/飞书/PushPlus/Server酱/Gotify/Telegram 的正文末尾会自动追加「本机号码: …」（未配置时省略）。
 
@@ -267,30 +302,40 @@ Bark 的 body 与钉钉/飞书/PushPlus/Server酱/Gotify/Telegram 的正文末�
 支持**读列表、切换、删除未启用的配置**。没有 eUICC 复位（`purge`）接口——那会清空整张卡。
 下载安装新配置不在设备上跑，步骤见 [esim-import.md](esim-import.md)。
 
-### GET /esim
+### GET /esim?sim=1|2
 
-异步读取（要发 3–4 条 APDU，约 1–3 秒）：
+异步读取指定卡的 EID 与配置列表（要发 3–4 条 APDU，约 1–3 秒）；`sim` 缺省 1（slot0），越界返回 HTTP 400。
+双卡时每张卡独立探测/错误/通道状态，操作一张卡不影响另一张。
 
 ```json
-{"success":true,"supported":true,"eid":"89049032123456789012345678901234","busy":false,
+{"success":true,"supported":true,"euicc":true,"eid":"89049032123456789012345678901234","busy":false,
  "profiles":[{"iccid":"89860012345678901234","aid":"A0000005591010FFFFFFFF8900001000",
   "name":"中国移动 主卡","provider":"CMCC","state":1,"class":2}],"message":""}
 ```
 
 - `supported`：模组是否支持 `AT+CCHO`/`AT+CGLA`（不支持时 `profiles` 为空、`message` 给原因）
+- `euicc`：`false` 表示该卡不是 eUICC（普通 SIM），页面显示「该卡不是 eUICC（普通 SIM）」；
+  飞行模式/无卡/通道被占用等情况仍为 `true`，原因见 `message`
 - `state`：1 使用中 / 0 未启用 / -1 未知；`class`：0 测试 / 1 预置 / 2 运营 / -1 未知
 - `name`：优先用卡里的 profileName，其次昵称，最后运营商名或 ICCID
 
-### POST /esim
+eSIM 事务全局串行（跨卡）：读列表/切卡/删除/APDU 通道操作同一时刻只跑一个。
+已有其他 eSIM 操作时本请求快速返回「eSIM 正忙，请稍后再试」，不会等待，也不阻塞短信/Ping/推送。
+切卡后的模组软重启窗口（`modem_busy`）内，`/esim` / `/esim/apdu` 返回
+`success:false` 与「该卡模组正在重启或切卡，请稍后重试」。
 
-表单 `id=<ICCID 或 32 位 AID>`，启用指定配置（eUICC 会自动停用当前生效的那条）：
+### POST /esim?sim=1|2
+
+表单 `id=<ICCID 或 32 位 AID>`，启用指定卡上的配置（eUICC 会自动停用当前生效的那条）；
+`sim` 也可放在表单里，缺省 1，越界 400：
 
 ```json
 {"success":true,"message":"已切换，模组正在重新注册网络（约 20 秒）"}
 ```
 
-成功后固件会在 2 秒后软重启模组（`AT+CFUN=1,1`）。失败时 `message` 是 eUICC 结果码的中文解释
-（找不到 / 状态不对 / 策略禁止 / CAT busy 等）；返回 5（CAT busy）会自动改用「不刷新」重试一次。
+成功后固件会在 2 秒后**只软重启目标槽位的模组**（`AT+CFUN=1,1`），另一张卡注册不断。
+失败时 `message` 是 eUICC 结果码的中文解释（找不到 / 状态不对 / 策略禁止 / CAT busy 等）；
+返回 5（CAT busy）会自动改用「不刷新」重试一次。
 
 表单再加 `action=delete` 时删除指定配置（`id` 同上）：
 
@@ -302,9 +347,10 @@ Bark 的 body 与钉钉/飞书/PushPlus/Server酱/Gotify/Telegram 的正文末�
   避免删掉唯一能用的卡。删除前固件会先读一次列表做这个检查。
 - 删除只发 `BF33`，不重启模组；返回码 1 表示找不到该 ICCID / AID。
 
-### POST /esim/apdu
+### POST /esim/apdu?sim=1|2
 
-给 PC 上的 `tools/esim_bridge.py` 用的原始 APDU 透传，表单：
+给 PC 上的 `tools/esim_bridge.py` 用的原始 APDU 透传；`sim` 可选（查询串或表单），缺省 1，越界 400。
+逻辑通道/最近通道按卡隔离，`--sim 2` 的 lpac 操作不会碰到卡 1。
 
 | 字段 | 说明 |
 |---|---|
@@ -332,6 +378,8 @@ Bark 的 body 与钉钉/飞书/PushPlus/Server酱/Gotify/Telegram 的正文末�
 ```
 
 `type`：1=发送短信，2=Ping，3=访问网址；`next`/`last` 为 epoch 秒；`repeat_days` 为 0 表示单次。
+`sim`（1/2）是该任务使用的卡；旧固件升级上来的任务没有 `tNsim`，回退到旧版实际驱动的卡
+（双卡=卡2、单卡=卡1），与升级前行为一致。
 `esim_iccid` 为空表示不切卡、用当前生效的配置执行；非空时到期先切换到该配置并等驻网
 （软重启模组 + 最长约 5 分钟等待漫游附着），驻网成功才执行保号动作，切换或驻网失败
 直接中止并推送失败通知，**不会在错的卡上执行**。`esim_restore` 为 true（默认）时
@@ -354,6 +402,7 @@ Bark 的 body 与钉钉/飞书/PushPlus/Server酱/Gotify/Telegram 的正文末�
 | `action` | `save`（默认）/ `delete` |
 | `index` | 任务下标；`-1` 表示新增 |
 | `type` | 1=短信 / 2=Ping / 3=HTTP |
+| `sim` | 1=卡1 / 2=卡2；新增任务缺省 1，更新任务缺省保持原卡；越界拒绝 |
 | `next` | 执行时间（epoch 秒） |
 | `repeat` | 循环天数，0=只执行一次，上限 365 |
 | `enabled` | `on`/`off` |
@@ -361,7 +410,7 @@ Bark 的 body 与钉钉/飞书/PushPlus/Server酱/Gotify/Telegram 的正文末�
 | `esim_iccid` | 可选，目标 eSIM 配置的 ICCID（10~23 位数字/十六进制，超长直接拒绝、不截断）；空=不切卡。只在保存时校验格式，配置是否存在在执行时读卡核对 |
 | `esim_restore` | `on`/`off`，保号后是否切回原卡；新建带 `esim_iccid` 的任务不传此字段时默认 `on`，更新任务不传则保持原值 |
 
-校验：类型非法、未选时间、短信缺号码/内容、网址不以 http(s) 开头、`esim_iccid` 格式非法都会拒绝；
+校验：类型非法、`sim` 越界、未选时间、短信缺号码/内容、网址不以 http(s) 开头、`esim_iccid` 格式非法都会拒绝；
 时间已过时仍接受，返回「任务已保存：时间已过，会在下一轮检查时立即补执行」。
 
 /config 返回的 channels 数组长度即当前通道数（1..50，默认 5）。

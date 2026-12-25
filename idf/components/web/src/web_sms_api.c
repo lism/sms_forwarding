@@ -45,7 +45,7 @@ static void sendsms_async(web_async_ctx_t *ctx, sbuf_t *out, const char **ctype)
     log_line("网页端发送短信请求");
     log_line("目标号码: %s", ctx->arg1);
     log_line("短信内容: %s", ctx->arg2);
-    bool ok = modem_send_sms(ctx->arg1, ctx->arg2, 30000);
+    bool ok = modem_send_sms(ctx->slot, ctx->arg1, ctx->arg2, 30000);
     if (util_equals(ctx->arg3, "json")) {
         *ctype = "application/json; charset=utf-8";
         if (ok) {
@@ -68,10 +68,20 @@ esp_err_t handler_sendsms(httpd_req_t *req)
     char *body = web_read_body(req);
     char phone[32] = {0};
     char content[1024] = {0};
+    char sim_s[8] = {0};
+    bool got_sim = web_query_get(req, "sim", sim_s, sizeof(sim_s));
     if (body) {
         web_form_get(body, "phone", phone, sizeof(phone));
         web_form_get(body, "content", content, sizeof(content));
+        if (!got_sim) {
+            web_form_get(body, "sim", sim_s, sizeof(sim_s));
+        }
         free(body);
+    }
+    int slot = 0;
+    if (!web_sim_value_to_slot(sim_s, &slot)) {
+        web_sim_reject(req);
+        return ESP_OK;
     }
     util_trim(phone);
     util_trim(content);
@@ -86,8 +96,9 @@ esp_err_t handler_sendsms(httpd_req_t *req)
     char json_flag[8] = {0};
     bool want_json = web_query_get(req, "json", json_flag, sizeof(json_flag)) &&
                      strcmp(json_flag, "1") == 0;
-    /* 组 PDU + 走 AT 发短信，栈留宽一点 */
-    web_spawn_async3_ex(req, sendsms_async, phone, content, want_json ? "json" : "", 10240);
+    /* 组 PDU + 走 AT 发短信，栈留宽一点；sim 决定目标卡 */
+    web_spawn_async3_ex_slot(req, sendsms_async, phone, content, want_json ? "json" : "",
+                             10240, (uint8_t)slot);
     return ESP_OK;
 }
 

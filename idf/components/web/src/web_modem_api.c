@@ -21,7 +21,7 @@ static void ping_async(web_async_ctx_t *ctx, sbuf_t *out, const char **ctype)
     const char *ip = (ctx->arg1[0] != '\0') ? ctx->arg1 : "qq.com";
     log_line("网页端发起 Ping: %s", ip);
     modem_ping_result_t result = {0};
-    bool ok = modem_ping_ip(ip, &result, 35000);
+    bool ok = modem_ping_ip(ctx->slot, ip, &result, 35000);
     if (ok) {
         web_json_ok(out, "%s", result.detail);
     } else {
@@ -35,8 +35,22 @@ esp_err_t handler_ping(httpd_req_t *req)
         return ESP_OK;
     }
     char ip[128] = {0};
+    char sim_s[8] = {0};
     web_query_get(req, "ip", ip, sizeof(ip));
-    web_spawn_async(req, ping_async, ip, "");
+    bool got_sim = web_query_get(req, "sim", sim_s, sizeof(sim_s));
+    if (!got_sim) {
+        char *body = web_read_body(req);
+        if (body) {
+            web_form_get(body, "sim", sim_s, sizeof(sim_s));
+            free(body);
+        }
+    }
+    int slot = 0;
+    if (!web_sim_value_to_slot(sim_s, &slot)) {
+        web_sim_reject(req);
+        return ESP_OK;
+    }
+    web_spawn_async3_ex_slot(req, ping_async, ip, "", "", 6144, (uint8_t)slot);
     return ESP_OK;
 }
 
@@ -45,7 +59,7 @@ static void keepalive_http_async(web_async_ctx_t *ctx, sbuf_t *out, const char *
     *ctype = "application/json; charset=utf-8";
     log_line("网页端发起保号 HTTP 访问: %s", ctx->arg1);
     modem_http_result_t result = {0};
-    bool ok = modem_http_get(ctx->arg1, &result, 45000);
+    bool ok = modem_http_get(ctx->slot, ctx->arg1, &result, 45000);
     if (ok) {
         web_json_ok(out, "%s", result.detail);
     } else {
@@ -59,13 +73,28 @@ esp_err_t handler_keepalive_http(httpd_req_t *req)
         return ESP_OK;
     }
     char url[512] = {0};
+    char sim_s[8] = {0};
     web_query_get(req, "url", url, sizeof(url));
+    bool got_sim = web_query_get(req, "sim", sim_s, sizeof(sim_s));
+    if (!got_sim) {
+        char *body = web_read_body(req);
+        if (body) {
+            web_form_get(body, "sim", sim_s, sizeof(sim_s));
+            free(body);
+        }
+    }
+    int slot = 0;
+    if (!web_sim_value_to_slot(sim_s, &slot)) {
+        web_sim_reject(req);
+        return ESP_OK;
+    }
     if (url[0] == '\0') {
         httpd_resp_set_type(req, "application/json; charset=utf-8");
         httpd_resp_sendstr(req, "{\"success\":false,\"message\":\"网址不能为空\"}");
         return ESP_OK;
     }
-    web_spawn_async3_ex(req, keepalive_http_async, url, "", "", 8192); /* 可能是 https，栈留够 TLS */
+    web_spawn_async3_ex_slot(req, keepalive_http_async, url, "", "", 8192,
+                             (uint8_t)slot); /* 可能是 https，栈留够 TLS */
     return ESP_OK;
 }
 
@@ -75,10 +104,11 @@ static void flight_async(web_async_ctx_t *ctx, sbuf_t *out, const char **ctype)
 {
     *ctype = "application/json; charset=utf-8";
     const char *action = ctx->arg1;
+    const int slot = ctx->slot;
 
     if (strcmp(action, "query") == 0) {
         log_line("网页端查询飞行模式: AT+CFUN?");
-        char *resp = modem_at("AT+CFUN?", 3000);
+        char *resp = modem_at(slot, "AT+CFUN?", 3000);
         const char *line = web_at_find_line(resp, "+CFUN:");
         if (!line) {
             web_json_fail(out, "查询失败");
@@ -116,7 +146,7 @@ static void flight_async(web_async_ctx_t *ctx, sbuf_t *out, const char **ctype)
     } else if (strcmp(action, "off") == 0) {
         target = 1;
     } else if (strcmp(action, "toggle") == 0) {
-        char *resp = modem_at("AT+CFUN?", 3000);
+        char *resp = modem_at(slot, "AT+CFUN?", 3000);
         const char *line = web_at_find_line(resp, "+CFUN:");
         int current = 1;
         if (line) {
@@ -134,12 +164,12 @@ static void flight_async(web_async_ctx_t *ctx, sbuf_t *out, const char **ctype)
     char cmd[32];
     snprintf(cmd, sizeof(cmd), "AT+CFUN=%d", target);
     log_line("切换飞行模式: %s", cmd);
-    char *resp = modem_at(cmd, 8000);
+    char *resp = modem_at(slot, cmd, 8000);
     bool ok = resp && strstr(resp, "OK");
     if (ok) {
         /* 立即同步就绪状态：开飞行模式后射频关闭，首页不能再显示「已就绪」。
          * 关闭飞行模式时保持 false，等 netmon 检测到重新注册后再置 true。 */
-        modem_set_ready(false);
+        modem_set_ready(slot, false);
         log_line("飞行模式已%s，模组就绪状态已同步为未就绪（等待网络守护重新确认）",
                  target == 4 ? "开启" : "关闭");
         web_json_ok(out, target == 4 ? "已开启飞行模式 ✈️<br>模组射频已关闭，无法收发短信"
@@ -152,9 +182,9 @@ static void flight_async(web_async_ctx_t *ctx, sbuf_t *out, const char **ctype)
 
 static void flight_state_async(web_async_ctx_t *ctx, sbuf_t *out, const char **ctype)
 {
-    (void)ctx;
     *ctype = "application/json; charset=utf-8";
-    char *resp = modem_at("AT+CFUN?", 3000);
+    const int slot = ctx->slot;
+    char *resp = modem_at(slot, "AT+CFUN?", 3000);
     const char *line = web_at_find_line(resp, "+CFUN:");
     if (!line) {
         web_json_fail(out, "查询失败");
@@ -175,19 +205,31 @@ esp_err_t handler_flight(httpd_req_t *req)
         return ESP_OK;
     }
     char action[16] = {0};
+    char sim_s[8] = {0};
     web_query_get(req, "action", action, sizeof(action));
-    if (!action[0]) {
+    bool got_sim = web_query_get(req, "sim", sim_s, sizeof(sim_s));
+    if (!action[0] || !got_sim) {
         char *body = web_read_body(req);
         if (body) {
-            web_form_get(body, "action", action, sizeof(action));
+            if (!action[0]) {
+                web_form_get(body, "action", action, sizeof(action));
+            }
+            if (!got_sim) {
+                web_form_get(body, "sim", sim_s, sizeof(sim_s));
+            }
             free(body);
         }
     }
-    if (strcmp(action, "state") == 0) {
-        web_spawn_async(req, flight_state_async, "", "");
+    int slot = 0;
+    if (!web_sim_value_to_slot(sim_s, &slot)) {
+        web_sim_reject(req);
         return ESP_OK;
     }
-    web_spawn_async(req, flight_async, action, "");
+    if (strcmp(action, "state") == 0) {
+        web_spawn_async3_ex_slot(req, flight_state_async, "", "", "", 6144, (uint8_t)slot);
+        return ESP_OK;
+    }
+    web_spawn_async3_ex_slot(req, flight_async, action, "", "", 6144, (uint8_t)slot);
     return ESP_OK;
 }
 
@@ -195,22 +237,127 @@ esp_err_t handler_flight(httpd_req_t *req)
 /* ---- 模组动作 ---- */
 static void reset_task(void *arg)
 {
-    int mode = (int)(intptr_t)arg;
+    /* 低 1 位是软/硬重启，高位是槽位：页面可按卡分别重启。 */
+    intptr_t code = (intptr_t)arg;
+    int slot = (int)(code >> 1);
+    int mode = (int)(code & 1);
+    if (slot < 0 || slot >= modem_slot_count()) {
+        slot = 0;
+    }
     if (mode == 0) {
-        modem_soft_reset(90000);
+        modem_soft_reset(slot, 90000);
     } else {
-        modem_hard_reset(90000);
+        modem_hard_reset(slot, 90000);
     }
     vTaskDelete(NULL);
+}
+
+/* 标准 IMEI 恰好 15 位十进制数字；模组序列号（字母数字、长度不定）不能当 IMEI 显示。 */
+static bool imei_valid(const char *s)
+{
+    size_t n = strlen(s);
+    if (n != 15) {
+        return false;
+    }
+    for (size_t i = 0; i < n; i++) {
+        if (s[i] < '0' || s[i] > '9') {
+            return false;
+        }
+    }
+    return true;
+}
+
+/**
+ * 从一行里取出 IMEI：P0 实测 `AT+CGSN=1` → `+CGSN: 865418000000000`，
+ * `AT+GSN=1` → `+GSN: 865418000000000`；允许冒号后空格、可选双引号。
+ * 也兼容个别固件直接回裸 15 位数字。只接受 15 位纯数字（F1）。
+ */
+static bool imei_from_line(const char *line, char *out, size_t cap)
+{
+    if (imei_valid(line)) {
+        snprintf(out, cap, "%s", line);
+        return true;
+    }
+    const char *p = strchr(line, ':');
+    if (!p) {
+        return false;
+    }
+    p++;
+    while (*p == ' ') p++;
+    char val[32];
+    size_t n = 0;
+    if (*p == '"') {
+        p++;
+        const char *end = strchr(p, '"');
+        if (!end) {
+            return false;
+        }
+        n = (size_t)(end - p);
+        if (n >= sizeof(val)) {
+            return false;
+        }
+        memcpy(val, p, n);
+        val[n] = '\0';
+    } else {
+        while (*p && *p != ' ' && *p != '\r' && *p != '\n' && n + 1 < sizeof(val)) {
+            val[n++] = *p++;
+        }
+        val[n] = '\0';
+    }
+    if (!imei_valid(val)) {
+        return false;
+    }
+    snprintf(out, cap, "%s", val);
+    return true;
+}
+
+/**
+ * 读取 15 位 IMEI：优先 AT+CGSN=1（标准 IMEI 查询），失败回退 AT+GSN=1。
+ *
+ * 裸 AT+CGSN 在部分 ML307 固件上返回 20 位字母数字序列号；这里只接受
+ * `+CGSN:`/`+GSN:` 前缀后的 15 位数字（或裸 15 位数字），其余内容忽略并记日志。
+ * 依据：P0 报告 §3.2、verify-report §2.2 #5 / §3 #3、评审 F1。
+ */
+static bool query_imei(int slot, char *out, size_t cap)
+{
+    static const char *const cmds[] = {"AT+CGSN=1", "AT+GSN=1"};
+    for (size_t c = 0; c < sizeof(cmds) / sizeof(cmds[0]); c++) {
+        char *resp = modem_at(slot, cmds[c], 4000);
+        if (!resp) {
+            log_line("[ML307] IMEI 查询 %s 无应答", cmds[c]);
+            continue;
+        }
+        bool found = false;
+        char *save = NULL;
+        for (char *line = strtok_r(resp, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+            util_trim(line);
+            if (!line[0] || strcmp(line, "OK") == 0 || strstr(line, "ERROR") ||
+                strcmp(line, cmds[c]) == 0) {
+                continue;
+            }
+            if (imei_from_line(line, out, cap)) {
+                found = true;
+                break;
+            }
+            log_line("[ML307] %s 返回非 15 位 IMEI 内容，忽略", cmds[c]);
+        }
+        free(resp);
+        if (found) {
+            return true;
+        }
+        log_line("[ML307] IMEI 查询 %s 未取到 15 位数字", cmds[c]);
+    }
+    return false;
 }
 
 static void modem_async(web_async_ctx_t *ctx, sbuf_t *out, const char **ctype)
 {
     *ctype = "application/json; charset=utf-8";
     const char *action = ctx->arg1;
+    const int slot = ctx->slot;
 
     if (strcmp(action, "signal") == 0) {
-        char *resp = modem_at("AT+CSQ", 4000);
+        char *resp = modem_at(slot, "AT+CSQ", 4000);
         const char *line = web_at_find_line(resp, "+CSQ:");
         char field[16];
         if (line && web_at_take_field(line, ':', 0, field, sizeof(field))) {
@@ -230,7 +377,7 @@ static void modem_async(web_async_ctx_t *ctx, sbuf_t *out, const char **ctype)
     }
 
     if (strcmp(action, "operator") == 0) {
-        char *resp = modem_at("AT+COPS?", 6000);
+        char *resp = modem_at(slot, "AT+COPS?", 6000);
         char name[48] = {0};
         if (resp) {
             const char *q1 = strchr(resp, '"');
@@ -256,26 +403,13 @@ static void modem_async(web_async_ctx_t *ctx, sbuf_t *out, const char **ctype)
     }
 
     if (strcmp(action, "imei") == 0) {
-        char *resp = modem_at("AT+GSN", 4000);
-        char imei[40] = {0};
-        if (resp) {
-            char *save = NULL;
-            for (char *line = strtok_r(resp, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
-                util_trim(line);
-                if (!line[0] || strcmp(line, "OK") == 0 || strstr(line, "ERROR") ||
-                    strcmp(line, "AT+GSN") == 0) {
-                    continue;
-                }
-                /* ML307Y 返回的是字母数字序列号，不一定纯数字 */
-                snprintf(imei, sizeof(imei), "%s", line);
-                break;
-            }
-            free(resp);
-        }
-        if (imei[0]) {
+        char imei[24] = {0};
+        if (query_imei(slot, imei, sizeof(imei))) {
             web_json_ok(out, "%s", imei);
         } else {
-            web_json_fail(out, "无法获取 IMEI/序列号");
+            /* 取不到可信 IMEI：页面保持空/原值，不回显可能不是 IMEI 的序列号 */
+            log_line("[ML307] 无法获取 15 位 IMEI（AT+CGSN=1 / AT+GSN=1 均失败）");
+            web_json_fail(out, "无法获取 IMEI");
         }
         return;
     }
@@ -289,28 +423,43 @@ esp_err_t handler_modem(httpd_req_t *req)
         return ESP_OK;
     }
     char action[24] = {0};
+    char sim_s[8] = {0};
     web_query_get(req, "action", action, sizeof(action));
-    if (!action[0]) {
+    bool got_sim = web_query_get(req, "sim", sim_s, sizeof(sim_s));
+    if (!action[0] || !got_sim) {
         char *body = web_read_body(req);
         if (body) {
-            web_form_get(body, "action", action, sizeof(action));
+            if (!action[0]) {
+                web_form_get(body, "action", action, sizeof(action));
+            }
+            if (!got_sim) {
+                web_form_get(body, "sim", sim_s, sizeof(sim_s));
+            }
             free(body);
         }
     }
+    int slot = 0;
+    if (!web_sim_value_to_slot(sim_s, &slot)) {
+        web_sim_reject(req);
+        return ESP_OK;
+    }
 
     if (strcmp(action, "restart") == 0) {
-        log_line("网页端请求软重启模组...");
+        log_line("网页端请求软重启模组（卡%d）...", slot + 1);
         web_send_json(req, true, "正在软重启模组，请等待约 20 秒后刷新页面");
-        xTaskCreate(reset_task, "modem_reset", 6144, (void *)(intptr_t)0, 3, NULL);
+        xTaskCreate(reset_task, "modem_reset", 6144, (void *)(intptr_t)((slot << 1) | 0), 3,
+                    NULL);
         return ESP_OK;
     }
     if (strcmp(action, "hardreset") == 0) {
-        log_line("网页端请求硬重启模组...");
-        web_send_json(req, true, "正在硬重启模组，请等待约 20 秒后刷新页面");
-        xTaskCreate(reset_task, "modem_reset", 6144, (void *)(intptr_t)1, 3, NULL);
+        log_line("网页端请求硬重启模组（卡%d）...", slot + 1);
+        web_send_json(req, true,
+                      "正在硬重启模组（EN 序列 + AT+CFUN=1,1 兜底）；若模组彻底无响应，请手动断电重启");
+        xTaskCreate(reset_task, "modem_reset", 6144, (void *)(intptr_t)((slot << 1) | 1), 3,
+                    NULL);
         return ESP_OK;
     }
-    web_spawn_async(req, modem_async, action, "");
+    web_spawn_async3_ex_slot(req, modem_async, action, "", "", 6144, (uint8_t)slot);
     return ESP_OK;
 }
 

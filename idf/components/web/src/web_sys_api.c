@@ -125,7 +125,7 @@ static void push_test_async(web_async_ctx_t *ctx, sbuf_t *out, const char **ctyp
     strftime(ts, sizeof(ts), "%y/%m/%d %H:%M:%S", &tmv);
 
     log_line("网页端测试推送通道: %s（类型 %u）", ch.name, (unsigned)ch.type);
-    bool ok = push_send_channel(&ch, "推送通道测试",
+    bool ok = push_send_channel(&ch, ctx->slot, "推送通道测试",
                                 "这是一条来自设备的测试消息，收到即说明该通道配置可用。", ts, true);
     if (ok) {
         web_json_ok(out, "测试消息已发送到「%s」", ch.name);
@@ -233,8 +233,8 @@ static void tasks_to_json(sbuf_t *out)
         if (!sched_task_get(i, &t)) {
             break;
         }
-        sbuf_printf(out, "%s{\"index\":%d,\"enabled\":%s,\"type\":%u,", i ? "," : "", i,
-                    t.enabled ? "true" : "false", (unsigned)t.type);
+        sbuf_printf(out, "%s{\"index\":%d,\"enabled\":%s,\"type\":%u,\"sim\":%u,", i ? "," : "",
+                    i, t.enabled ? "true" : "false", (unsigned)t.type, (unsigned)t.slot + 1);
         append_json_str(out, "phone", t.phone, true);
         append_json_str(out, "text", t.text, true);
         append_json_str(out, "host", t.host, true);
@@ -336,6 +336,25 @@ esp_err_t handler_tasks(httpd_req_t *req)
     if (web_form_get(body, "esim_iccid", val, sizeof(val))) {
         iccid_len = strlen(val);
         snprintf(t.esim_iccid, sizeof(t.esim_iccid), "%s", val);
+    }
+    char sim_s[8] = {0};
+    bool sim_ok = true;
+    if (web_form_get(body, "sim", sim_s, sizeof(sim_s)) && sim_s[0]) {
+        int slot = 0;
+        if (web_sim_value_to_slot(sim_s, &slot)) {
+            t.slot = (uint8_t)slot;
+        } else {
+            sim_ok = false;
+        }
+    } else if (index < 0) {
+        t.slot = 0; /* 新任务默认卡1；编辑旧任务不带 sim 时保持原槽位 */
+    }
+    if (!sim_ok) {
+        web_json_fail(&out, "sim 参数无效（1=卡1，2=卡2）");
+        free(body);
+        httpd_resp_send(req, sbuf_cstr(&out), out.len);
+        sbuf_free(&out);
+        return ESP_OK;
     }
     char restore_s[8] = {0};
     if (web_form_get(body, "esim_restore", restore_s, sizeof(restore_s))) {

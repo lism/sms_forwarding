@@ -68,6 +68,29 @@ bool web_require_auth(httpd_req_t *req)
     return false;
 }
 
+bool web_sim_value_to_slot(const char *sim, int *slot)
+{
+    if (!slot) {
+        return false;
+    }
+    int v = 1;
+    if (sim && sim[0]) {
+        v = atoi(sim);
+    }
+    if (v < 1 || v > modem_slot_count()) {
+        return false;
+    }
+    *slot = v - 1;
+    return true;
+}
+
+void web_sim_reject(httpd_req_t *req)
+{
+    httpd_resp_set_status(req, "400 Bad Request");
+    httpd_resp_set_type(req, "application/json; charset=utf-8");
+    httpd_resp_sendstr(req, "{\"success\":false,\"message\":\"sim 参数无效（1=卡1，2=卡2）\"}");
+}
+
 /* ---- 参数解析 ---- */
 static void url_decode(const char *src, char *out, size_t cap)
 {
@@ -243,8 +266,8 @@ static void async_spawn_fail(httpd_req_t *req, bool copy_ready, httpd_req_t *cop
     }
 }
 
-esp_err_t web_spawn_async3_ex(httpd_req_t *req, web_async_fn fn, const char *arg1, const char *arg2,
-                              const char *arg3, size_t stack)
+esp_err_t web_spawn_async3_ex_slot(httpd_req_t *req, web_async_fn fn, const char *arg1,
+                                   const char *arg2, const char *arg3, size_t stack, uint8_t slot)
 {
     httpd_req_t *copy = NULL;
     esp_err_t err = httpd_req_async_handler_begin(req, &copy);
@@ -260,6 +283,7 @@ esp_err_t web_spawn_async3_ex(httpd_req_t *req, web_async_fn fn, const char *arg
     }
     ctx->req = copy;
     ctx->fn = fn;
+    ctx->slot = slot;
     snprintf(ctx->arg1, sizeof(ctx->arg1), "%s", arg1 ? arg1 : "");
     snprintf(ctx->arg2, sizeof(ctx->arg2), "%s", arg2 ? arg2 : "");
     snprintf(ctx->arg3, sizeof(ctx->arg3), "%s", arg3 ? arg3 : "");
@@ -271,6 +295,12 @@ esp_err_t web_spawn_async3_ex(httpd_req_t *req, web_async_fn fn, const char *arg
         return ESP_ERR_NO_MEM;
     }
     return ESP_OK;
+}
+
+esp_err_t web_spawn_async3_ex(httpd_req_t *req, web_async_fn fn, const char *arg1, const char *arg2,
+                              const char *arg3, size_t stack)
+{
+    return web_spawn_async3_ex_slot(req, fn, arg1, arg2, arg3, stack, 0);
 }
 
 esp_err_t web_spawn_async3(httpd_req_t *req, web_async_fn fn, const char *arg1, const char *arg2,
@@ -365,6 +395,173 @@ static uint32_t hash_section(const app_config_t *c, int section)
     return h;
 }
 
+/** 纯数字且长度在 [minlen,maxlen] 内（用于 PLMN）。 */
+static bool modem_digits(const char *s, size_t minlen, size_t maxlen)
+{
+    size_t n = strlen(s);
+    if (n < minlen || n > maxlen) {
+        return false;
+    }
+    for (size_t i = 0; i < n; i++) {
+        if (s[i] < '0' || s[i] > '9') {
+            return false;
+        }
+    }
+    return true;
+}
+
+/**
+ * P4a：解析/校验/写入每卡配置（s1 系列 / s2 系列）。调用方必须已持有 config_lock。
+ * 空值=保持不变；黑名单用 sNblk_clear=1 清除。校验失败返回 false 并给 err。
+ * 注意：APN 密码只写不读，任何错误消息都不包含字段值。
+ */
+static bool apply_modem_cfg_fields(const char *body, app_config_t *cfg, bool *saw,
+                                   char *err, size_t err_cap)
+{
+    *saw = false;
+    for (int i = 0; i < MODEM_SLOT_MAX; i++) {
+        modem_cfg_t *m = config_modem(i);
+        if (!m) {
+            continue;
+        }
+        char key[24];
+        char val[CFG_BLACKLIST_LEN];
+
+        snprintf(key, sizeof(key), "s%ulabel", i + 1);
+        if (web_form_get(body, key, val, sizeof(val))) {
+            *saw = true;
+            util_trim(val);
+            if (strlen(val) >= sizeof(m->label)) {
+                snprintf(err, err_cap, "SIM%d 标签过长（最多 %u 字节）", i + 1,
+                         (unsigned)(sizeof(m->label) - 1));
+                return false;
+            }
+            /* 允许提交空串清除自定义显示名（回退“卡N”）。 */
+            snprintf(m->label, sizeof(m->label), "%s", val);
+        }
+
+        snprintf(key, sizeof(key), "s%uself", i + 1);
+        if (web_form_get(body, key, val, sizeof(val))) {
+            *saw = true;
+            util_trim(val);
+            if (strlen(val) >= sizeof(m->self_phone)) {
+                snprintf(err, err_cap, "SIM%d 本机号码过长（最多 %u 字节）", i + 1,
+                         (unsigned)(sizeof(m->self_phone) - 1));
+                return false;
+            }
+            /* 空串 = 清除（下次启动重新 AT+CNUM 自动获取），页面上预填了已存值，
+             * 只有用户主动删空才会触发。 */
+            snprintf(m->self_phone, sizeof(m->self_phone), "%s", val);
+        }
+
+        char om[8] = {0}, oa[8] = {0}, oc[16] = {0};
+        /* 键名带槽号，逐个拼 */
+        snprintf(key, sizeof(key), "s%uopM", i + 1);
+        bool has_m = web_form_get(body, key, om, sizeof(om)) && om[0] != '\0';
+        snprintf(key, sizeof(key), "s%uopA", i + 1);
+        bool has_a = web_form_get(body, key, oa, sizeof(oa)) && oa[0] != '\0';
+        snprintf(key, sizeof(key), "s%uopC", i + 1);
+        bool has_c = web_form_get(body, key, oc, sizeof(oc));
+        util_trim(oc);
+        if (oc[0] == '\0') {
+            has_c = false; /* 空=保持不变 */
+        }
+        if (has_m || has_a || has_c) {
+            *saw = true;
+            int mode = has_m ? atoi(om) : m->operator_mode;
+            int act = has_a ? atoi(oa) : m->operator_act;
+            if (mode != OPERATOR_MODE_AUTO && mode != OPERATOR_MODE_MANUAL) {
+                snprintf(err, err_cap, "SIM%d 选网模式无效", i + 1);
+                return false;
+            }
+            if (act != OPERATOR_ACT_2G && act != OPERATOR_ACT_3G && act != OPERATOR_ACT_LTE) {
+                snprintf(err, err_cap, "SIM%d 网络类型无效", i + 1);
+                return false;
+            }
+            const char *code = has_c ? oc : m->operator_code;
+            if (mode == OPERATOR_MODE_MANUAL && !modem_digits(code, 5, 6)) {
+                snprintf(err, err_cap, "SIM%d 手动选网需填写 5~6 位数字 PLMN", i + 1);
+                return false;
+            }
+            m->operator_mode = (uint8_t)mode;
+            m->operator_act = (uint8_t)act;
+            if (has_c) {
+                snprintf(m->operator_code, sizeof(m->operator_code), "%s", code);
+            }
+        }
+
+        char apn_v[CFG_MED_LEN] = {0}, apn_u[24] = {0}, apn_p[24] = {0};
+        snprintf(key, sizeof(key), "s%uapn", i + 1);
+        bool has_apn = web_form_get(body, key, apn_v, sizeof(apn_v));
+        snprintf(key, sizeof(key), "s%uapnU", i + 1);
+        bool has_u = web_form_get(body, key, apn_u, sizeof(apn_u));
+        snprintf(key, sizeof(key), "s%uapnP", i + 1);
+        bool has_p = web_form_get(body, key, apn_p, sizeof(apn_p));
+        if (has_apn || has_u || has_p) {
+            *saw = true;
+            util_trim(apn_v);
+            util_trim(apn_u);
+            util_trim(apn_p);
+            const char *a = has_apn ? apn_v : m->apn;
+            const char *u = has_u ? apn_u : m->apn_user;
+            const char *p = has_p ? apn_p : m->apn_pass;
+            bool ok = strlen(a) < sizeof(m->apn) && strlen(u) < sizeof(m->apn_user) &&
+                      strlen(u) <= 16 && strlen(p) < sizeof(m->apn_pass) && strlen(p) <= 16;
+            for (size_t k = 0; ok && a[k]; k++) {
+                char ch = a[k];
+                if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') ||
+                      (ch >= 'A' && ch <= 'Z') || ch == '.' || ch == '-' || ch == '_')) {
+                    ok = false;
+                }
+            }
+            for (size_t k = 0; ok && u[k]; k++) {
+                if (u[k] < 0x20 || u[k] > 0x7e || u[k] == '"' || u[k] == '\\') {
+                    ok = false;
+                }
+            }
+            for (size_t k = 0; ok && p[k]; k++) {
+                if (p[k] < 0x20 || p[k] > 0x7e || p[k] == '"' || p[k] == '\\') {
+                    ok = false;
+                }
+            }
+            if (!ok) {
+                snprintf(err, err_cap,
+                         "SIM%d APN 只能含字母数字和 . - _；用户名/密码 ≤16 字符 ASCII", i + 1);
+                return false;
+            }
+            if (has_apn) {
+                snprintf(m->apn, sizeof(m->apn), "%s", apn_v);
+            }
+            if (has_u) {
+                snprintf(m->apn_user, sizeof(m->apn_user), "%s", apn_u);
+            }
+            if (has_p) {
+                snprintf(m->apn_pass, sizeof(m->apn_pass), "%s", apn_p);
+            }
+        }
+
+        snprintf(key, sizeof(key), "s%ublk_clear", i + 1);
+        char cv[8] = {0};
+        bool clear_blk = web_form_get(body, key, cv, sizeof(cv)) &&
+                         (strcmp(cv, "1") == 0 || strcmp(cv, "on") == 0);
+        snprintf(key, sizeof(key), "s%ublk", i + 1);
+        bool has_blk = web_form_get(body, key, val, sizeof(val));
+        if (clear_blk || has_blk) {
+            *saw = true;
+            if (clear_blk) {
+                m->blacklist[0] = '\0';
+            } else if (val[0]) {
+                if (strlen(val) >= sizeof(m->blacklist)) {
+                    snprintf(err, err_cap, "SIM%d 黑名单过长", i + 1);
+                    return false;
+                }
+                snprintf(m->blacklist, sizeof(m->blacklist), "%s", val);
+            }
+        }
+    }
+    return true;
+}
+
 esp_err_t handler_save(httpd_req_t *req)
 {
     if (!web_require_auth(req)) {
@@ -383,6 +580,15 @@ esp_err_t handler_save(httpd_req_t *req)
     uint32_t h_before[8];
     for (int sc = 0; sc < 8; sc++) {
         h_before[sc] = hash_section(cfg, sc);
+    }
+
+    /* P4a 每卡配置的旧哈希（用于“是否变化”的通知；不含 PIN）。 */
+    uint32_t modem_hash_before = fnv1a(cfg->modems, sizeof(cfg->modems), 2166136261u);
+
+    /* SIM PIN 的旧值（用于“是否变化”的通知）；值本身绝不写日志/响应。 */
+    char old_pin[MODEM_SLOT_MAX][9];
+    for (int i = 0; i < MODEM_SLOT_MAX; i++) {
+        snprintf(old_pin[i], sizeof(old_pin[i]), "%s", cfg->sim_pin[i]);
     }
 
     if (web_form_get(body, "webUser", value, sizeof(value))) {
@@ -422,6 +628,42 @@ esp_err_t handler_save(httpd_req_t *req)
     if (web_form_get(body, "numberBlackList", value, sizeof(value))) {
         snprintf(cfg->blacklist, sizeof(cfg->blacklist), "%s", value);
     }
+
+    /* SIM PIN：空 = 保持；clear=1 清除；非空必须 4–8 位数字。这里只解析/校验，
+     * 真正写入推迟到保存前（避免后续校验失败时内存里已经是半套配置）。 */
+    char pin_val[MODEM_SLOT_MAX][16];
+    bool pin_has[MODEM_SLOT_MAX];
+    bool pin_clear[MODEM_SLOT_MAX];
+    for (int i = 0; i < MODEM_SLOT_MAX; i++) {
+        char key[16], ckey[24], cval[8] = {0};
+        snprintf(key, sizeof(key), "sim%u_pin", i + 1);
+        snprintf(ckey, sizeof(ckey), "sim%u_pin_clear", i + 1);
+        pin_has[i] = web_form_get(body, key, pin_val[i], sizeof(pin_val[i]));
+        if (pin_has[i]) {
+            util_trim(pin_val[i]);
+            if (pin_val[i][0] && !config_sim_pin_valid(pin_val[i])) {
+                char err[96];
+                snprintf(err, sizeof(err), "SIM%d PIN 必须为 4–8 位数字（留空保持不变）", i + 1);
+                config_unlock();
+                free(body);
+                web_send_json(req, false, err);
+                return ESP_OK;
+            }
+        }
+        pin_clear[i] = web_form_get(body, ckey, cval, sizeof(cval)) &&
+                       (strcmp(cval, "1") == 0 || strcmp(cval, "on") == 0);
+    }
+#if MODEM_SLOT_MAX == 1
+    {
+        char extra[16] = {0};
+        if (web_form_get(body, "sim2_pin", extra, sizeof(extra)) && extra[0]) {
+            config_unlock();
+            free(body);
+            web_send_json(req, false, "当前板型只有 1 个 SIM 槽位");
+            return ESP_OK;
+        }
+    }
+#endif
 
     /* 选网配置：先完整校验再落盘，避免存进半套配置 */
     char op_mode_str[8] = {0}, op_code[16] = {0}, op_act_str[8] = {0};
@@ -521,6 +763,29 @@ esp_err_t handler_save(httpd_req_t *req)
         }
     }
 
+    /* P4a：旧顶层字段语义=slot0，先落到 modems[0]，再叠加 sN* 新字段覆盖。 */
+    modem_cfg_t *m0 = config_modem(0);
+    if (m0) {
+        snprintf(m0->self_phone, sizeof(m0->self_phone), "%s", cfg->self_phone);
+        m0->operator_mode = cfg->operator_mode;
+        m0->operator_act = cfg->operator_act;
+        snprintf(m0->operator_code, sizeof(m0->operator_code), "%s", cfg->operator_code);
+        snprintf(m0->apn, sizeof(m0->apn), "%s", cfg->apn);
+        snprintf(m0->apn_user, sizeof(m0->apn_user), "%s", cfg->apn_user);
+        snprintf(m0->apn_pass, sizeof(m0->apn_pass), "%s", cfg->apn_pass);
+        snprintf(m0->blacklist, sizeof(m0->blacklist), "%s", cfg->blacklist);
+    }
+    bool saw_modem_fields = false;
+    char modem_err[96] = {0};
+    if (!apply_modem_cfg_fields(body, cfg, &saw_modem_fields, modem_err, sizeof(modem_err))) {
+        config_unlock();
+        free(body);
+        web_send_json(req, false, modem_err);
+        return ESP_OK;
+    }
+    /* 旧全局字段改为 slot0 的镜像（GET 旧字段/status/push 读它） */
+    config_sync_legacy_mirror();
+
     /* 静态 IP：只有「固定 IP」模式才校验；字段保留，方便以后切回来。
      * 保存后需要重启设备或点「重连 WiFi」才生效。 */
     char net_mode[8] = {0};
@@ -614,6 +879,20 @@ esp_err_t handler_save(httpd_req_t *req)
         }
     }
 
+    /* SIM PIN 落配置：clear 优先；空输入表示保持。 */
+    bool ch_pin = false;
+    for (int i = 0; i < MODEM_SLOT_MAX; i++) {
+        if (pin_clear[i]) {
+            cfg->sim_pin[i][0] = '\0';
+        } else if (pin_has[i] && pin_val[i][0]) {
+            snprintf(cfg->sim_pin[i], sizeof(cfg->sim_pin[i]), "%s", pin_val[i]);
+        }
+        if (strcmp(old_pin[i], cfg->sim_pin[i]) != 0) {
+            ch_pin = true;
+        }
+        memset(pin_val[i], 0, sizeof(pin_val[i]));
+    }
+
     char json_flag[8] = {0};
     bool want_json = web_query_get(req, "json", json_flag, sizeof(json_flag)) &&
                      strcmp(json_flag, "1") == 0;
@@ -626,8 +905,10 @@ esp_err_t handler_save(httpd_req_t *req)
     bool ch_oper = h_before[5] != hash_section(cfg, 5);
     bool ch_self = h_before[6] != hash_section(cfg, 6);
     bool ch_net = h_before[7] != hash_section(cfg, 7);
+    bool ch_modem =
+        modem_hash_before != fnv1a(cfg->modems, sizeof(cfg->modems), 2166136261u);
     bool changed = ch_creds || ch_mail || ch_admin || ch_black || ch_push || ch_oper || ch_self ||
-                   ch_net;
+                   ch_net || ch_pin || ch_modem;
 
     config_save_locked();
     config_unlock();
@@ -670,6 +951,12 @@ esp_err_t handler_save(httpd_req_t *req)
     if (ch_net) {
         sbuf_append(&items, "\n· 网络 IP 配置（重启设备后生效）");
     }
+    if (ch_pin) {
+        sbuf_append(&items, "\n· SIM PIN（重启或重新初始化模组后生效）");
+    }
+    if (ch_modem && saw_modem_fields) {
+        sbuf_append(&items, "\n· 每卡配置（APN/选网/本机号/黑名单/标签，重启或重新初始化后生效）");
+    }
 
     sbuf_t text;
     sbuf_init(&text);
@@ -682,6 +969,12 @@ esp_err_t handler_save(httpd_req_t *req)
     }
     if (ch_net) {
         sbuf_append(&text, "\n\n网络 IP 配置已保存，重启设备或点「重连 WiFi」后生效。");
+    }
+    if (ch_pin) {
+        sbuf_append(&text, "\n\nSIM PIN 已保存，重启设备或重新初始化模组后生效。");
+    }
+    if (ch_modem && saw_modem_fields) {
+        sbuf_append(&text, "\n\n每卡配置已保存，重启设备或重新初始化模组后生效。");
     }
     notify_system("短信转发器配置已更新", sbuf_cstr(&text));
     log_line("配置已更新：%s", sbuf_cstr(&items));
@@ -805,9 +1098,9 @@ esp_err_t handler_status(httpd_req_t *req)
                 (unsigned)(esp_get_free_heap_size() / 1024),
                 (long long)(esp_timer_get_time() / 1000000));
     modem_reg_t reg;
-    modem_net_info(&reg);
+    modem_net_info(0, &reg);
     sbuf_printf(&out, "\"modem_ready\":%s,\"net_stat\":%d,\"net_csq\":%d,\"net_sim\":%s,",
-                modem_ready() ? "true" : "false", reg.stat, reg.csq,
+                modem_any_ready() ? "true" : "false", reg.stat, reg.csq,
                 reg.sim_ready ? "true" : "false");
 
     app_config_t *cfg = config_lock();
@@ -815,6 +1108,13 @@ esp_err_t handler_status(httpd_req_t *req)
     bool mail_enabled = cfg->mail_enabled;
     char self_phone[sizeof(((app_config_t *)0)->self_phone)];
     snprintf(self_phone, sizeof(self_phone), "%s", cfg->self_phone);
+    /* 每卡标签/本机号：出锁后再读 cfg 不安全，先复制出来。 */
+    char sim_label[MODEM_SLOT_MAX][sizeof(((modem_cfg_t *)0)->label)];
+    char sim_self[MODEM_SLOT_MAX][sizeof(((modem_cfg_t *)0)->self_phone)];
+    for (int i = 0; i < MODEM_SLOT_MAX; i++) {
+        snprintf(sim_label[i], sizeof(sim_label[i]), "%s", cfg->modems[i].label);
+        snprintf(sim_self[i], sizeof(sim_self[i]), "%s", cfg->modems[i].self_phone);
+    }
     int push_count = 0;
     for (int i = 0; i < cfg->channel_count; i++) {
         if (config_push_channel_valid(&cfg->channels[i])) {
@@ -836,8 +1136,23 @@ esp_err_t handler_status(httpd_req_t *req)
     sbuf_printf(&out, "\",\"ota_state\":%d,\"device_name\":\"", (int)ota.state);
     util_json_escape(&out, host);
     sbuf_append(&out, "\",\"model\":\"");
-    util_json_escape(&out, modem_model());
-    sbuf_append(&out, "\"}");
+    util_json_escape(&out, modem_model(0));
+    sbuf_append(&out, "\",\"sims\":[");
+    for (int i = 0; i < modem_slot_count(); i++) {
+        modem_reg_t r = {0};
+        modem_net_info(i, &r);
+        sbuf_printf(&out, "%s{\"slot\":%d,\"sim\":%d,\"label\":\"", i ? "," : "", i, i + 1);
+        util_json_escape(&out, sim_label[i]);
+        sbuf_printf(&out, "\",\"present\":%s,\"ready\":%s,\"stat\":%d,\"csq\":%d,"
+                          "\"sim_ready\":%s,\"model\":\"",
+                    modem_init_done(i) ? "true" : "false", modem_ready(i) ? "true" : "false",
+                    r.stat, r.csq, r.sim_ready ? "true" : "false");
+        util_json_escape(&out, modem_model(i));
+        sbuf_append(&out, "\",\"self_phone\":\"");
+        util_json_escape(&out, sim_self[i]);
+        sbuf_append(&out, "\"}");
+    }
+    sbuf_append(&out, "]}");
     httpd_resp_set_type(req, "application/json; charset=utf-8");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     httpd_resp_send(req, sbuf_cstr(&out), out.len);
@@ -872,20 +1187,44 @@ esp_err_t handler_config(httpd_req_t *req)
     append_str_field(&out, "smtp_pass", cfg->smtp_pass, true);
     append_str_field(&out, "smtp_to", cfg->smtp_to, true);
     append_str_field(&out, "admin_phone", cfg->admin_phone, true);
-    append_str_field(&out, "self_phone", cfg->self_phone, true);
-    append_str_field(&out, "blacklist", cfg->blacklist, true);
+    /* 旧顶层字段语义 = slot 0（P4a） */
+    const modem_cfg_t *m0 = &cfg->modems[0];
+    append_str_field(&out, "self_phone", m0->self_phone, true);
+    append_str_field(&out, "blacklist", m0->blacklist, true);
     sbuf_printf(&out, "\"operator_mode\":%u,\"operator_act\":%u,",
-                (unsigned)cfg->operator_mode, (unsigned)cfg->operator_act);
-    append_str_field(&out, "operator_code", cfg->operator_code, true);
-    append_str_field(&out, "apn", cfg->apn, true);
-    append_str_field(&out, "apn_user", cfg->apn_user, true);
-    append_str_field(&out, "apn_pass", cfg->apn_pass, true);
+                (unsigned)m0->operator_mode, (unsigned)m0->operator_act);
+    append_str_field(&out, "operator_code", m0->operator_code, true);
+    append_str_field(&out, "apn", m0->apn, true);
+    append_str_field(&out, "apn_user", m0->apn_user, true);
+    append_str_field(&out, "apn_pass", m0->apn_pass, true);
     sbuf_printf(&out, "\"net_static\":%s,", cfg->net_static ? "true" : "false");
     append_str_field(&out, "net_ip", cfg->net_ip, true);
     append_str_field(&out, "net_gw", cfg->net_gw, true);
     append_str_field(&out, "net_mask", cfg->net_mask, true);
     append_str_field(&out, "net_dns", cfg->net_dns, true);
-    sbuf_append(&out, "\"channels\":[");
+    sbuf_printf(&out, "\"sim1_pin_set\":%s,", cfg->sim_pin[0][0] ? "true" : "false");
+#if MODEM_SLOT_MAX > 1
+    sbuf_printf(&out, "\"sim2_pin_set\":%s,", cfg->sim_pin[1][0] ? "true" : "false");
+#else
+    sbuf_append(&out, "\"sim2_pin_set\":false,");
+#endif
+    /* P4a：每卡配置数组（不输出 APN 密码，只给 apn_set；黑名单给内容和 set 标志） */
+    sbuf_append(&out, "\"modems\":[");
+    for (int i = 0; i < MODEM_SLOT_MAX; i++) {
+        const modem_cfg_t *m = &cfg->modems[i];
+        sbuf_printf(&out, "%s{\"slot\":%d,", i ? "," : "", i);
+        append_str_field(&out, "label", m->label, true);
+        append_str_field(&out, "self_phone", m->self_phone, true);
+        sbuf_printf(&out, "\"operator_mode\":%u,\"operator_act\":%u,",
+                    (unsigned)m->operator_mode, (unsigned)m->operator_act);
+        append_str_field(&out, "operator_code", m->operator_code, true);
+        append_str_field(&out, "apn", m->apn, true);
+        append_str_field(&out, "apn_user", m->apn_user, true);
+        sbuf_printf(&out, "\"apn_set\":%s,", m->apn[0] ? "true" : "false");
+        append_str_field(&out, "blacklist", m->blacklist, true);
+        sbuf_printf(&out, "\"blacklist_set\":%s}", m->blacklist[0] ? "true" : "false");
+    }
+    sbuf_append(&out, "],\"channels\":[");
     for (int i = 0; i < cfg->channel_count; i++) {
         const push_channel_t *ch = &cfg->channels[i];
         sbuf_printf(&out, "%s{\"enabled\":%s,\"type\":%u,", i ? "," : "",
@@ -960,6 +1299,7 @@ esp_err_t web_server_start(void)
     register_uri(s_server, "/log", HTTP_GET, handler_log);
     register_uri(s_server, "/decode", HTTP_GET, handler_decode);
     register_uri(s_server, "/status", HTTP_GET, handler_status);
+    register_uri(s_server, "/health", HTTP_GET, handler_health);
     register_uri(s_server, "/config", HTTP_GET, handler_config);
     register_uri(s_server, "/selftest", HTTP_GET, handler_selftest);
     register_uri(s_server, "/push_test", HTTP_POST, handler_push_test);

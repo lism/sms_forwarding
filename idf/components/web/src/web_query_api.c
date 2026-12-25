@@ -11,9 +11,9 @@
 
 /* 前台「信息查询」：ATI / 信号 / SIM / 驻网 / WiFi 都拼成 HTML 表格返回。 */
 /* ---- 信息查询 ---- */
-static void query_ati(sbuf_t *out)
+static void query_ati(int slot, sbuf_t *out)
 {
-    char *resp = modem_at("ATI", 3000);
+    char *resp = modem_at(slot, "ATI", 3000);
     if (!resp || !strstr(resp, "OK")) {
         web_json_fail(out, "查询失败: %s", resp ? resp : "模组无响应");
         free(resp);
@@ -43,9 +43,9 @@ static void query_ati(sbuf_t *out)
     sbuf_free(&table);
 }
 
-static void query_signal(sbuf_t *out)
+static void query_signal(int slot, sbuf_t *out)
 {
-    char *resp = modem_at("AT+CESQ", 3000);
+    char *resp = modem_at(slot, "AT+CESQ", 3000);
     const char *line = web_at_find_line(resp, "+CESQ:");
     if (!line) {
         web_json_fail(out, "查询失败: %s", resp ? resp : "模组无响应");
@@ -92,12 +92,12 @@ static void query_signal(sbuf_t *out)
     free(resp);
 }
 
-static void query_siminfo(sbuf_t *out)
+static void query_siminfo(int slot, sbuf_t *out)
 {
     sbuf_t table;
     sbuf_init(&table);
 
-    char *resp = modem_at("AT+CIMI", 3000);
+    char *resp = modem_at(slot, "AT+CIMI", 3000);
     char imsi[32] = "未知";
     if (resp) {
         char *save = NULL;
@@ -123,14 +123,14 @@ static void query_siminfo(sbuf_t *out)
 
     /* ML307Y 不支持 AT+ICCID，退回到 AT+QCCID（移远/中移风格） */
     char iccid[40] = "";
-    resp = modem_at("AT+ICCID", 3000);
+    resp = modem_at(slot, "AT+ICCID", 3000);
     const char *line = web_at_find_line(resp, "+ICCID:");
     if (line) {
         web_at_take_after(line, ':', iccid, sizeof(iccid));
     }
     free(resp);
     if (!iccid[0]) {
-        resp = modem_at("AT+QCCID", 3000);
+        resp = modem_at(slot, "AT+QCCID", 3000);
         line = web_at_find_line(resp, "+QCCID:");
         if (line) {
             web_at_take_after(line, ':', iccid, sizeof(iccid));
@@ -139,7 +139,7 @@ static void query_siminfo(sbuf_t *out)
     }
     web_json_table_row(&table, "ICCID", iccid[0] ? iccid : "未知");
 
-    resp = modem_at("AT+CNUM", 3000);
+    resp = modem_at(slot, "AT+CNUM", 3000);
     char phone[32] = "未存储或不支持";
     if (resp) {
         const char *p = strstr(resp, ",\"");
@@ -161,12 +161,12 @@ static void query_siminfo(sbuf_t *out)
     sbuf_free(&table);
 }
 
-static void query_network(sbuf_t *out)
+static void query_network(int slot, sbuf_t *out)
 {
     sbuf_t table;
     sbuf_init(&table);
 
-    char *resp = modem_at("AT+CEREG?", 3000);
+    char *resp = modem_at(slot, "AT+CEREG?", 3000);
     char stat_field[8] = "";
     const char *line = web_at_find_line(resp, "+CEREG:");
     if (line) {
@@ -184,7 +184,7 @@ static void query_network(sbuf_t *out)
     }
     web_json_table_row(&table, "网络注册", reg);
 
-    resp = modem_at("AT+COPS?", 3000);
+    resp = modem_at(slot, "AT+COPS?", 3000);
     char oper[48] = "未知";
     if (resp) {
         const char *q1 = strchr(resp, '"');
@@ -200,12 +200,12 @@ static void query_network(sbuf_t *out)
     }
     web_json_table_row(&table, "运营商", oper);
 
-    resp = modem_at("AT+CGACT?", 3000);
+    resp = modem_at(slot, "AT+CGACT?", 3000);
     const char *pdp = (resp && strstr(resp, "+CGACT: 1,1")) ? "已激活" : "未激活";
     free(resp);
     web_json_table_row(&table, "数据连接", pdp);
 
-    resp = modem_at("AT+CGDCONT?", 3000);
+    resp = modem_at(slot, "AT+CGDCONT?", 3000);
     char apn[64] = "未知";
     if (resp) {
         const char *p = strstr(resp, ",\"");
@@ -270,14 +270,15 @@ static void query_async(web_async_ctx_t *ctx, sbuf_t *out, const char **ctype)
 {
     *ctype = "application/json; charset=utf-8";
     const char *type = ctx->arg1;
+    const int slot = ctx->slot;
     if (strcmp(type, "ati") == 0) {
-        query_ati(out);
+        query_ati(slot, out);
     } else if (strcmp(type, "signal") == 0) {
-        query_signal(out);
+        query_signal(slot, out);
     } else if (strcmp(type, "siminfo") == 0) {
-        query_siminfo(out);
+        query_siminfo(slot, out);
     } else if (strcmp(type, "network") == 0) {
-        query_network(out);
+        query_network(slot, out);
     } else if (strcmp(type, "wifi") == 0) {
         query_wifi(out);
     } else {
@@ -291,14 +292,28 @@ esp_err_t handler_query(httpd_req_t *req)
         return ESP_OK;
     }
     char type[24] = {0};
-    if (!web_query_get(req, "type", type, sizeof(type))) {
+    char sim_s[8] = {0};
+    bool got_type = web_query_get(req, "type", type, sizeof(type));
+    bool got_sim = web_query_get(req, "sim", sim_s, sizeof(sim_s));
+    if (!got_type || !got_sim) {
         char *body = web_read_body(req);
         if (body) {
-            web_form_get(body, "type", type, sizeof(type));
+            if (!got_type) {
+                web_form_get(body, "type", type, sizeof(type));
+            }
+            if (!got_sim) {
+                web_form_get(body, "sim", sim_s, sizeof(sim_s));
+            }
             free(body);
         }
     }
-    web_spawn_async(req, query_async, type, "");
+    int slot = 0;
+    if (!web_sim_value_to_slot(sim_s, &slot)) {
+        web_sim_reject(req);
+        return ESP_OK;
+    }
+    /* 与 web_spawn_async 相同的 6 KB 栈，只是额外带上目标卡号 */
+    web_spawn_async3_ex_slot(req, query_async, type, "", "", 6144, (uint8_t)slot);
     return ESP_OK;
 }
 
@@ -312,7 +327,7 @@ static void at_async(web_async_ctx_t *ctx, sbuf_t *out, const char **ctype)
         return;
     }
     log_line("网页端发送AT指令: %s", ctx->arg1);
-    char *resp = modem_at(ctx->arg1, 8000);
+    char *resp = modem_at(ctx->slot, ctx->arg1, 8000);
     if (resp && resp[0]) {
         log_line("模组响应: %s", resp);
         web_json_ok(out, "%s", resp);
@@ -328,14 +343,26 @@ esp_err_t handler_at(httpd_req_t *req)
         return ESP_OK;
     }
     char cmd[160] = {0};
-    web_query_get(req, "cmd", cmd, sizeof(cmd));
-    if (!cmd[0]) {
+    char sim_s[8] = {0};
+    bool got_cmd = web_query_get(req, "cmd", cmd, sizeof(cmd));
+    bool got_sim = web_query_get(req, "sim", sim_s, sizeof(sim_s));
+    if (!got_cmd || !got_sim) {
         char *body = web_read_body(req);
         if (body) {
-            web_form_get(body, "cmd", cmd, sizeof(cmd));
+            if (!got_cmd) {
+                web_form_get(body, "cmd", cmd, sizeof(cmd));
+            }
+            if (!got_sim) {
+                web_form_get(body, "sim", sim_s, sizeof(sim_s));
+            }
             free(body);
         }
     }
-    web_spawn_async(req, at_async, cmd, "");
+    int slot = 0;
+    if (!web_sim_value_to_slot(sim_s, &slot)) {
+        web_sim_reject(req);
+        return ESP_OK;
+    }
+    web_spawn_async3_ex_slot(req, at_async, cmd, "", "", 6144, (uint8_t)slot);
     return ESP_OK;
 }

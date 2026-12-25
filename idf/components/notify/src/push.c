@@ -210,28 +210,41 @@ static void build_texts(const char *title, const char *message, const char *time
     sbuf_free(&s_time);
 }
 
-static void build_request(const push_channel_t *ch, const char *title, const char *message,
-                          const char *timestamp, bool is_notice, push_request_t *req)
+static void build_request(const push_channel_t *ch, int slot, const char *title,
+                          const char *message, const char *timestamp, bool is_notice,
+                          push_request_t *req)
 {
     request_init(req);
 
-    sbuf_t s_title, s_msg, s_time, s_phone, content, plain;
+    sbuf_t s_title, s_msg, s_time, s_phone, s_sim_label, content, plain;
     sbuf_init(&s_title);
     sbuf_init(&s_msg);
     sbuf_init(&s_time);
     sbuf_init(&s_phone);
+    sbuf_init(&s_sim_label);
     sbuf_init(&content);
     sbuf_init(&plain);
     util_json_escape(&s_title, title ? title : "");
     util_json_escape(&s_msg, message ? message : "");
     util_json_escape(&s_time, timestamp ? timestamp : "");
 
-    /* 本机号码：来自配置（可由用户手填或启动时自动获取） */
+    /* 本机号码/来源卡：按 slot 取每卡配置（用户手填或启动时自动获取）；
+     * 系统通知（slot<0）没有来源卡，沿用全局镜像，{sim_slot} 留空。 */
     char self_phone[sizeof(((app_config_t *)0)->self_phone)];
+    char sim_slot[8] = {0};
+    char sim_label[sizeof(((modem_cfg_t *)0)->label)] = {0};
     app_config_t *cfg = config_lock();
-    snprintf(self_phone, sizeof(self_phone), "%s", cfg->self_phone);
+    const modem_cfg_t *m = config_modem(slot);
+    if (m) {
+        snprintf(self_phone, sizeof(self_phone), "%s", m->self_phone);
+        config_modem_label(slot, sim_label, sizeof(sim_label));
+        snprintf(sim_slot, sizeof(sim_slot), "%d", slot + 1);
+    } else {
+        snprintf(self_phone, sizeof(self_phone), "%s", cfg->self_phone);
+    }
     config_unlock();
     util_json_escape(&s_phone, self_phone);
+    util_json_escape(&s_sim_label, sim_label);
 
     build_texts(title ? title : "", message ? message : "", timestamp ? timestamp : "", self_phone,
                 is_notice, &content, &plain);
@@ -333,6 +346,12 @@ static void build_request(const push_channel_t *ch, const char *title, const cha
             } else if (strncmp(p, "{self_phone}", 12) == 0) {
                 sbuf_append(&req->body, sbuf_cstr(&s_phone));
                 p += 12;
+            } else if (strncmp(p, "{sim_label}", 11) == 0) {
+                sbuf_append(&req->body, sbuf_cstr(&s_sim_label));
+                p += 11;
+            } else if (strncmp(p, "{sim_slot}", 10) == 0) {
+                sbuf_append(&req->body, sim_slot);
+                p += 10;
             } else {
                 sbuf_append_char(&req->body, *p++);
             }
@@ -391,12 +410,13 @@ static void build_request(const push_channel_t *ch, const char *title, const cha
     sbuf_free(&s_msg);
     sbuf_free(&s_time);
     sbuf_free(&s_phone);
+    sbuf_free(&s_sim_label);
     sbuf_free(&content);
     sbuf_free(&plain);
 }
 
-bool push_send_channel(const push_channel_t *channel, const char *title, const char *message,
-                       const char *timestamp, bool is_notice)
+bool push_send_channel(const push_channel_t *channel, int slot, const char *title,
+                       const char *message, const char *timestamp, bool is_notice)
 {
     if (!channel->enabled) {
         return false;
@@ -404,7 +424,7 @@ bool push_send_channel(const push_channel_t *channel, const char *title, const c
     const char *name = channel->name[0] ? channel->name : "通道";
 
     push_request_t req;
-    build_request(channel, title, message, timestamp, is_notice, &req);
+    build_request(channel, slot, title, message, timestamp, is_notice, &req);
     if (req.url.len == 0) {
         log_line("[%s] 推送 URL 为空，跳过", name);
         request_free(&req);
@@ -451,8 +471,8 @@ bool push_channel_needs_time(const push_channel_t *channel)
            (channel->type == PUSH_TYPE_DINGTALK || channel->type == PUSH_TYPE_FEISHU);
 }
 
-void push_send_all_filtered(const char *title, const char *message, const char *timestamp,
-                            bool is_notice, push_time_filter_t filter)
+void push_send_all_filtered(int slot, const char *title, const char *message,
+                            const char *timestamp, bool is_notice, push_time_filter_t filter)
 {
     app_config_t *cfg = config_lock();
     int total = cfg->channel_count;
@@ -486,14 +506,15 @@ void push_send_all_filtered(const char *title, const char *message, const char *
     log_line("=== 开始多通道推送（%d 个，%s）===", count,
              is_notice ? "系统通知" : "短信");
     for (int i = 0; i < count; i++) {
-        push_send_channel(&snap[i], title, message, timestamp, is_notice);
+        push_send_channel(&snap[i], slot, title, message, timestamp, is_notice);
         vTaskDelay(pdMS_TO_TICKS(100));
     }
     log_line("=== 多通道推送完成 ===");
     free(snap);
 }
 
-void push_send_all(const char *title, const char *message, const char *timestamp, bool is_notice)
+void push_send_all(int slot, const char *title, const char *message, const char *timestamp,
+                   bool is_notice)
 {
-    push_send_all_filtered(title, message, timestamp, is_notice, PUSH_FILTER_ALL);
+    push_send_all_filtered(slot, title, message, timestamp, is_notice, PUSH_FILTER_ALL);
 }

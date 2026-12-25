@@ -12,6 +12,7 @@
 
 typedef struct {
     bool enabled;
+    uint8_t slot;        /* 用哪张卡执行（P1b 只有 0；NVS tNsim 留 P4） */
     uint8_t type;        /* SCHED_TYPE_* */
     char phone[24];      /* 短信目标号码 */
     char text[160];      /* 短信内容 */

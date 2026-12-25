@@ -53,3 +53,8 @@ CONFIG_LWIP_SNTP_MAX_SERVERS=3
 # 调试时先关掉。模拟 BOD 由 bootloader 打开、无法关闭，真正的深压降仍会静默复位。
 # 发布固件前请删掉这一行，否则写 flash 期间掉压有损坏风险。
 CONFIG_ESP_BROWNOUT_DET=n
+
+# ---- P7a 可观测性 ----
+# /health 的任务栈高水位用 uxTaskGetSystemState() 一次性快照；
+# 关闭时该 API 不存在，编译会失败。
+CONFIG_FREERTOS_USE_TRACE_FACILITY=y

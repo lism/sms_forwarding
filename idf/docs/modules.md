@@ -32,6 +32,18 @@
 
 JSON 转义、URL 编码、Base64、HMAC-SHA256→Base64（钉钉/飞书签名）、UTC 毫秒时间戳。
 
+### health（`core/health.h`，P7a）
+
+- 启动次数：NVS namespace `sms_state`、键 `bootCount`（uint32，每次启动 +1）；
+  NVS 打不开时只在 RAM 计 1，并记一条日志。
+- `/health` 的任务高水位：`health_task_snapshot()` 每次用一次 `uxTaskGetSystemState`
+  临时分配数组、返回前释放；只返回实际存在的关键任务
+  （`at_rd0/1`、`modem0/1`、`netmon0/1`、`httpd`、`notify`、`forwarder`、`main`）。
+  值单位是 FreeRTOS `StackType_t` 字数；依赖 `CONFIG_FREERTOS_USE_TRACE_FACILITY=y`。
+- 周期日志：由 sched 的 20 秒循环调用 `health_tick()`，每 30 分钟才真正输出一条
+  `[HEALTH] heap free=... min=... largest=... | task name=...`，不另建任务/大缓冲。
+- 启动日志：`[HEALTH] boot_count=... reset_reason=... version=... profile=... heap_free=...KB`。
+
 ## modem
 
 ### at_client
@@ -117,29 +129,39 @@ JSON 转义、URL 编码、Base64、HMAC-SHA256→Base64（钉钉/飞书签名�
 
 ### netmon（蜂窝网络守护）
 
-- 每 60 秒用 `AT`、`AT+CPIN?`、`AT+CREG?`、`AT+CEREG?`、`AT+CSQ`、`AT+CFUN?` 检查一次，
-  全部是**信令查询，不发短信、不激活数据连接，零资费**；每轮开头还会调一次
-  `modem_sms_config_check()`（多数轮次只是空跑，不打 AT）；
+- **每 slot 一个独立 netmon 任务**（`netmon0`/`netmon1`）：每 60 秒用 `AT`、`AT+CPIN?`、
+  `AT+CREG?`、`AT+CEREG?`、`AT+CSQ`、`AT+CFUN?` 检查本卡，全部是**信令查询，不发短信、
+  不激活数据连接，零资费**；每轮开头还会调一次本槽的 `modem_sms_config_check(slot)`
+  （多数轮次只是空跑，不打 AT）。失败计数/退避/5 轮告警都在各自 `modem_ctx_t` 里，
+  一张卡掉线不会改变另一张卡的检查节奏；
 - 连续 2 次确认未注册才判定掉线；已注册但连续 3 次 `CSQ=99`（读不到信号）同样视为射频卡死；
 - 自愈阶梯：`AT+CFUN=4 → AT+CFUN=1 → AT+COPS`（射频重启 + 按配置重新选网；
   第 1 级的飞行模式保持时长按 TCP 式退避：首次 10 秒，每次失败翻倍，上限 5 分钟，
   注册恢复后回到 10 秒；
   自动模式 `AT+COPS=0`，手动模式重发 `AT+COPS=1,2,"<PLMN>",<AcT>`，不会把手动配置覆盖成自动）
-  → `AT+CFUN=1,1`（软重启，不再断电）→ EN 引脚断电（硬重启）；
+  → `AT+CFUN=1,1`（软重启，不再断电）→ EN 引脚断电（硬重启；ML307 运行中 EN 可能
+  无法真正断电，探活若仍有应答则转 `AT+CFUN=1,1` 兜底）；
 - 三级都失败算一轮，冷却 5 分钟后从第 1 级重来，避免无 SIM 卡时无休止断电；
 - **模组独占操作窗口**（`modem_busy_*`，计数式）：切卡流程（sched 定时切卡、
   Web 手动切换）自管复位与驻网等待，窗口内守护暂停自愈升级，避免与切卡互踩——
-  真机曾出现切卡后守护 EN 断电、模组上电不应答需冷断电恢复的教训；
-  上层流程用 `try_begin` 互斥（同一时刻只允许一个切卡流程）；卡死判据用心跳：
+  真机曾出现切卡后守护 EN 断电、模组上电不应答需冷断电恢复的教训；窗口按 slot 计数，
+  卡 A 的切卡/软复位不会暂停卡 B 的 netmon；上层流程用 `try_begin` 互斥（同一时刻只允许
+  一个切卡流程）；卡死判据用心跳：
   持有方在等待循环里 `kick`，心跳超 120 秒未刷新才放行自愈，与流程总时长解耦，
   正常长流程（最坏十几分钟）不会误放行、真泄漏也能及时恢复；
 - 日常掉线自动重连**只写日志**；连续 5 轮（每轮含一次飞行模式重启 + 软/硬重启）都失败才发一次通知，
-  内容包含掉线起始时间；之后若恢复，再发一条恢复通知；
-- 用户手动开飞行模式（`CFUN=4`）时暂停检测，不会擅自把射频打开。
+  内容包含掉线起始时间；之后若恢复，再发一条恢复通知。事件回调携带 `slot`，
+  `app_main` 用 `notify_system_ex(slot, …)` 发送，双卡标题/正文自动带 `[标签]/[卡N]`，
+  同一轮掉线只发一次失败、一次恢复；
+- 用户手动开飞行模式（`CFUN=4`）时只暂停**该槽**检测，不会擅自把射频打开；另一张卡照常。
+- 板载 LED 只有一个：用 `led_set_slot(slot, off)` 按卡汇总，任一张卡离线就点亮、
+  全部恢复才熄灭；单卡与原来的 `led_set` 等价。LED 不参与自愈判定。
 
 ### modem_hw
 
-EN 引脚（GPIO5，低电平断电）与板载 LED（GPIO8，低电平点亮）。
+EN 引脚（GPIO5，低电平断电）与板载 LED（GPIO8，低电平点亮）。LED 由
+`led_set_slot(slot, on)` 按卡汇总：任一张卡离线点亮、全部恢复才熄灭；`led_blink`
+结束后也会恢复这个汇总状态。
 
 ## net
 
@@ -205,15 +227,16 @@ EN 引脚（GPIO5，低电平断电）与板载 LED（GPIO8，低电平点亮）
 | 钉钉机器人 | 4 | url + key1(secret，HMAC 签名) |
 | PushPlus | 5 | key1(token) + key2(channel) |
 | Server酱 | 6 | key1(sendkey) |
-| 自定义模板 | 7 | url + 模板（`{sender}{message}{timestamp}{self_phone}`） |
+| 自定义模板 | 7 | url + 模板（`{sender}{message}{timestamp}{self_phone}{sim_slot}{sim_label}`） |
 | 飞书机器人 | 8 | url + key1(secret) |
 | Gotify | 9 | url + key1(token) |
 | Telegram | 10 | key1(chat_id) + key2(bot token)，url 可填反代前缀 |
 
-本机号码 `self_phone` 由 `config.self_phone` 提供（后台手填，或启动时 AT+CNUM 自动获取）：
+本机号码按短信来源卡取 `modem_cfg_t.self_phone`（系统通知用 slot0/全局镜像；后台手填，或启动时 AT+CNUM 自动获取）：
 文本型通道（钉钉/飞书/PushPlus/Server酱/Gotify/Telegram）在文案末尾自动追加「本机号码: …」，
 POST JSON 多一个 `self_phone` 字段，GET 多一个 `self_phone` 查询参数，Bark 追加到 body，
-自定义模板用 `{self_phone}` 占位符自行摆放。
+自定义模板用 `{self_phone}` 占位符自行摆放；双卡额外提供 `{sim_slot}`（1/2）与
+`{sim_label}`（卡显示名，未配置为「卡N」），邮件/推送的 `[卡N]` 标签也优先用该显示名。
 
 响应体业务码校验（钉钉/飞书/PushPlus/Server酱/Telegram）：`esp_http_client_perform()` 会把响应体读走，
 所以响应体要在 `HTTP_EVENT_ON_DATA` 回调里自己攒一份，`esp_http_client_read_response()` 只能拿到空串。
@@ -226,7 +249,12 @@ POST JSON 多一个 `self_phone` 字段，GET 多一个 `self_phone` 查询参�
 
 1. 黑名单命中 → 丢弃（支持 `+86` 前缀差异）；
 2. 管理员号码 + `SMS:号码:内容` → 发短信并回执邮件；
-3. 管理员号码 + `RESET` → 邮件通知 → 等待通知队列 → 硬重启模组 → 整机重启；
+3. 管理员号码 + `RESET`：
+   - 单卡：邮件通知 → 等待通知队列 → 硬重启唯一模组 → 整机重启（与旧版一致）；
+   - 双卡：依次对每个 slot `modem_hard_reset(slot, 60000)`（EN 序列 + AT 探活 +
+     `AT+CFUN=1,1` 兜底），每次结果写日志，然后邮件通知「两张卡已复位后重启」→
+     `notify_drain(15000)` → `esp_restart()`；某张卡超时/失败也继续复位下一张并重启，
+     不会因为一张卡卡死而卡住管理员命令；
 4. 管理员号码 + `RESETPASS` → 后台账号密码恢复默认（admin/admin123）并写入 NVS →
    `notify_system()` 发到所有已启用通道，正文带默认账号密码与设备地址，等待通知队列后返回；
 5. 其它 → `notify_sms()`。
@@ -280,7 +308,7 @@ POST JSON 多一个 `self_phone` 字段，GET 多一个 `self_phone` 查询参�
 ## web
 
 - 源码按资源拆分，新增接口放对应文件、处理函数统一在 `web_internal.h` 声明：
-  - `web_server.c`：路由注册、Basic 认证、表单解析、/save /config /status /log；
+  - `web_server.c`：路由注册、Basic 认证、表单解析、/save /config /status /health /log；
   - `web_json.c`：统一 JSON 响应（`web_json_ok/fail`）与表格行；`web_at.c`：AT 应答取行/取字段；
   - `web_sms_api.c`：发短信、PDU 解码诊断；`web_query_api.c`：ATI/信号/SIM/驻网/WiFi 查询、原始 AT；
   - `web_modem_api.c`：保号 Ping/HTTP、飞行模式、模组重启、网络自检；

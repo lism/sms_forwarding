@@ -14,6 +14,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "core/board.h"
+
 #define PUSH_CHANNEL_MAX 50
 #define PUSH_CHANNEL_MIN 1
 #define PUSH_CHANNEL_DEFAULT 5
@@ -50,6 +52,20 @@ typedef struct {
     char custom_body[256];
 } push_channel_t;
 
+/** 每卡（slot）配置。空字符串/0 表示“未设置”，由加载时按 profile 回退旧全局键。 */
+typedef struct {
+    bool enabled; /* 预留：本轮固定 true，不启用开关语义 */
+    char label[24];       /* 显示名，可为空（P4b 页面回退“卡N”） */
+    char self_phone[24];  /* 本机号码；空则启动时 AT+CNUM 自动填 */
+    uint8_t operator_mode; /* 0=自动，1=手动 */
+    uint8_t operator_act;  /* 0=2G / 2=3G / 7=LTE */
+    char operator_code[8]; /* PLMN */
+    char apn[CFG_MED_LEN];
+    char apn_user[24];
+    char apn_pass[24];
+    char blacklist[CFG_BLACKLIST_LEN]; /* 空=使用全局黑名单 */
+} modem_cfg_t;
+
 typedef struct {
     /* 邮件通道开关：可关闭；NVS 缺少 mailEnable 键时视为开启，兼容老配置 */
     bool mail_enabled;
@@ -61,11 +77,17 @@ typedef struct {
     char admin_phone[CFG_SMALL_LEN];
     /* 本机（SIM 卡）号码：可在后台填写；为空时启动阶段尝试 AT+CNUM 自动获取 */
     char self_phone[24];
+    /* 按槽 SIM PIN（4–8 位数字，空=未配置）。下标=slot；NVS 键 s1pin/s2pin。
+     * 只用于 AT+CPIN 自动解锁，任何日志/JSON/页面都不得回显。 */
+    char sim_pin[MODEM_SLOT_MAX][9];
     push_channel_t *channels; /* 动态通道数组（堆上分配） */
     int channel_count;
     char web_user[CFG_SMALL_LEN];
     char web_pass[CFG_SMALL_LEN];
     char blacklist[CFG_BLACKLIST_LEN];
+    /* 每卡配置（P4a）：modems[slot] 是模组实际使用的 APN/选网/本机号/黑名单。
+     * 旧全局字段仍保留，作为 slot0 的兼容镜像（Web 旧字段/status/push 读它）。 */
+    modem_cfg_t modems[MODEM_SLOT_MAX];
     /* 选网（键名与 Arduino 版一致：operatorMode / operatorCode，新增 operatorAct） */
     uint8_t operator_mode; /* 0=自动，1=手动 */
     uint8_t operator_act;  /* 0=2G / 2=3G / 7=LTE */
@@ -111,6 +133,15 @@ bool config_email_valid(const app_config_t *cfg);
 /** 邮件通道真正可用：开关打开且 SMTP 配置完整。 */
 bool config_mail_active(const app_config_t *cfg);
 bool config_push_channel_valid(const push_channel_t *ch);
+
+/** SIM PIN 合法：空串（未配置）或 4–8 位纯数字。 */
+bool config_sim_pin_valid(const char *pin);
+
+/**
+ * 取 slot 的 SIM PIN（拷贝，调用方负责清零）。未配置/槽位非法返回 false。
+ * 注意：这个值绝不能被日志/JSON 输出。
+ */
+bool config_get_sim_pin(int slot, char *out, size_t cap);
 /** 调整通道数量（1..PUSH_CHANNEL_MAX），需在持锁状态下调用。 */
 bool config_set_channel_count(int count);
 
@@ -122,7 +153,31 @@ bool config_any_valid(void);
 bool config_state_get_last_ip(char *out, size_t cap);
 void config_state_set_last_ip(const char *ip);
 
-/** 发送者是否为管理员（忽略 +86 前缀）。 */
-bool config_sender_is_admin(const char *sender);
-/** 发送者是否在号码黑名单中。 */
-bool config_sender_blocked(const char *sender);
+/**
+ * 取某槽的每卡配置（**调用方必须已持有 config_lock()**）；越界返回 NULL。
+ * 这是 P4a 新增的权威来源；旧全局字段只是 slot0 的镜像。
+ */
+modem_cfg_t *config_modem(int slot);
+
+/**
+ * 旧版（无槽位概念）配置/任务对应的槽位：单卡 0，双卡 1（旧固件在双卡板上实际驱动 SIM2）。
+ * P4a 配置迁移与 P4b 老定时任务回退共用，别在调用方重复写 profile 判断。
+ */
+int config_modem_legacy_slot(void);
+
+/**
+ * 取某槽的显示名（**调用方必须已持有 config_lock()**）：label 非空用它，
+ * 否则回退“卡N”；slot 越界输出空串。推送/邮件标签与模板统一走这里。
+ */
+void config_modem_label(int slot, char *out, size_t cap);
+
+/**
+ * 把 modems[0] 的卡级字段同步回旧全局字段（status/push/旧脚本兼容）。
+ * 调用方必须已持有 config_lock()。加载完成与 Web 修改 slot0 后调用。
+ */
+void config_sync_legacy_mirror(void);
+
+/** 发送者是否为管理员（忽略 +86 前缀）。管理员号码全局唯一；slot 预留。 */
+bool config_sender_is_admin(int slot, const char *sender);
+/** 发送者是否在号码黑名单中：本卡黑名单优先，空则全局黑名单。 */
+bool config_sender_blocked(int slot, const char *sender);

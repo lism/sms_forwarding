@@ -11,6 +11,12 @@ bool web_auth_ok(httpd_req_t *req);
 /** 未通过认证时自动发送 401，返回 false。 */
 bool web_require_auth(httpd_req_t *req);
 
+/* ---- sim 参数 ---- */
+/** sim=1|2 → slot（0/1）；缺省/空 → slot0；越界/非数字返回 false。 */
+bool web_sim_value_to_slot(const char *sim, int *slot);
+/** 发送 400 JSON：sim 参数无效。 */
+void web_sim_reject(httpd_req_t *req);
+
 /* ---- 请求参数 ---- */
 /** 读取并 URL 解码查询参数，不存在返回 false。 */
 bool web_query_get(httpd_req_t *req, const char *key, char *out, size_t cap);
@@ -30,6 +36,7 @@ typedef void (*web_async_fn)(web_async_ctx_t *ctx, sbuf_t *out, const char **con
 
 struct web_async_ctx {
     httpd_req_t *req;
+    uint8_t slot;    /* 目标模组卡号；P1b 固定 0（P4 从 sim 参数解析） */
     web_async_fn fn;
     char arg1[512];  /* 可能承载整条 PDU（最长约 350 字符） */
     char arg2[1024]; /* 短信正文 */
@@ -50,6 +57,13 @@ esp_err_t web_spawn_async3(httpd_req_t *req, web_async_fn fn, const char *arg1, 
  */
 esp_err_t web_spawn_async3_ex(httpd_req_t *req, web_async_fn fn, const char *arg1, const char *arg2,
                               const char *arg3, size_t stack);
+
+/**
+ * 同上，并指定 ctx->slot（P2 起 /at、/query 的 sim 参数用）。
+ * slot 由调用方校验；不传 sim 的处理器用 web_spawn_async3_ex（slot=0）。
+ */
+esp_err_t web_spawn_async3_ex_slot(httpd_req_t *req, web_async_fn fn, const char *arg1,
+                                   const char *arg2, const char *arg3, size_t stack, uint8_t slot);
 
 /* ---- 共用小工具（web_json.c / web_at.c） ---- */
 /** 输出 {"success":..,"message":".."}，消息按 JSON 转义。 */
@@ -73,6 +87,7 @@ esp_err_t handler_tasks(httpd_req_t *req);
 esp_err_t handler_save(httpd_req_t *req);
 esp_err_t handler_log(httpd_req_t *req);
 esp_err_t handler_status(httpd_req_t *req);
+esp_err_t handler_health(httpd_req_t *req);
 esp_err_t handler_config(httpd_req_t *req);
 esp_err_t handler_decode(httpd_req_t *req);
 esp_err_t handler_selftest(httpd_req_t *req);

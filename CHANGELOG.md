@@ -1,0 +1,59 @@
+# Changelog
+
+版本号规则：`YYYYMMDD.HHMM`（`PROJECT_VER`，CI/构建注入），字符串可直接比较新旧。
+单/双卡固件共用版本号，构建目录/包名区分：
+`sms_forwarder-single-ota.bin` / `sms_forwarder-dual-ota.bin`。
+
+## 2026-12-25 公开发布（fork，双卡 P0~P7a）
+
+- 首次公开本 fork：以 `chenxuuu/sms_forwarding` @ `bf123a5` 为基线，MIT 署名保留；
+  README 写明上游不支持多卡、本 fork 自行维护，并新增 `idf/docs/status-and-power.md`
+  （项目现状 + 功耗/温度未实测说明与补测建议）。
+- 发布树去掉了内部过程记录与测试中的个人数据（IMEI/ICCID/手机号/IP/SSID 等）。
+
+## 2026-12-25（P7a，版本 20261225.*）
+
+- 新增 `GET /health`（Basic 鉴权）：uptime、复位原因（文本+码）、持久化启动次数、
+  版本、heap free/min/largest、关键任务栈高水位（`uxTaskGetSystemState` 单次快照）。
+- 启动日志新增 `[HEALTH] boot_count/reset_reason/version/profile/heap_free`；
+  每 30 分钟输出一条 `[HEALTH] heap free/min/largest | task ...`（由 sched 20s 循环驱动）。
+- `sms_state` / `bootCount`：每次启动 +1，OTA/NVS 保留。
+- 开启 `CONFIG_FREERTOS_USE_TRACE_FACILITY` 以支持任务快照。
+- 新增 `tools/soak_poll.ps1`（默认 72h、60s，CSV 追加，REBOOT/POLL_FAIL 标记）。
+- 文档：`idf/docs/dual-card.md`、build-flash/OTA 步骤、`/health` 与 soak 用法；
+  双卡构建/flash、per-card 配置、PIN/标签/黑名单、Web `sim`、eSIM 分卡、自愈/RESET 与
+  EN 无法断电的故障语义。
+- 单卡 profile 仅新增接口/日志，既有行为、通知文案与烧录方式不变。
+
+## 2026-12（P6，eSIM 分卡）
+
+- `/esim`、`/esim/apdu` 支持 `sim=1|2`；eSIM 页卡1/卡2 选择、按卡 EID/Profile/切换/删除；
+- eSIM 全局事务锁（递归、跨卡串行），Web/调度按“先事务锁再 slot modem_busy”；
+- `euicc=false` 明确普通 SIM；切卡只重启目标槽；APDU 桥 `--sim`。
+
+## 2026-12（P5，自愈/RESET/文案）
+
+- netmon 严格分卡核对；通知事件携带 slot，双卡加 `[标签]/[卡N]`；
+- LED 改为按卡汇总；
+- 管理员 `RESET` 双卡逐卡硬复位后整机重启；单卡路径不变；
+- 硬复位帮助文案说明 EN 可能无法断电、彻底无响应需手动断电。
+
+## 2026-12（P4a/P4b，按卡配置与页面）
+
+- `modem_cfg_t` / NVS `s1*`、`s2*`：标签、本机号、选网、APN、黑名单按卡；
+- `/status.sims[]`、`/config.modems[]`；`/sendsms`、`/ping`、`/keepalive_http`、`/flight`、
+  `/modem`、`/query`、`/at` 支持 `sim`；
+- 定时任务 `tNsim`、推送模板 `{sim_slot}`/`{sim_label}`、通知标签；
+- 双卡 Web UI/日志过滤；单卡隐藏新控件，保存字段保持旧版。
+
+## 2026-12（P1–P3、M1、PIN）
+
+- ML307A/ML307Y 兼容与保守 AT 补丁（CPIN 分类、重试上限、CNMA、IMEI、CGACT）；
+- 双 UART/并行初始化、per-slot AT 实例/锁/URC、业务层 slot 贯穿；
+- 长短信聚合健壮性（分段/总段数/重复段）；按槽 SIM PIN 自动解锁（日志/JSON 不回显）；
+- 双卡静态内存裁剪（日志环/组装器/URC 队列）。
+
+## 更早
+
+- 早期 Arduino 版（`code/`）功能与分区/NVS 键保持兼容；IDF 版从 Arduino 布局原地升级。
+- OTA 双槽/NVS 保持、模块化组件（core/modem/net/notify/forwarder/sched/web/ota/esim）。
