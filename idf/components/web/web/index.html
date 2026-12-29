@@ -2136,7 +2136,7 @@ jsQR 1.4.0 — https://github.com/cozmo/jsQR — Apache License 2.0
   }
   /* 版本检查走浏览器：设备不联网，接口换地址也不会再受堆内存限制。
      GitHub 的 release 资产地址没有 CORS 头，只能走 api.github.com。 */
-  var OTA_API = 'https://api.github.com/repos/chenxuuu/sms_forwarding/releases/latest';
+  var OTA_API = 'https://api.github.com/repos/lism/sms_forwarding/releases/latest';
   var OTA_TTL = 12 * 3600 * 1000;   /* 12 小时内不重复请求，避开 API 限流 */
   function otaRemoteRead(){
     try { return JSON.parse(LS.getItem('otaRemote') || 'null'); } catch(e){ return null; }
@@ -2177,10 +2177,18 @@ jsQR 1.4.0 — https://github.com/cozmo/jsQR — Apache License 2.0
       .then(function(j){
         var ver = ((j && j.name) || '').trim();
         if (!/^\d{8}\.\d{4}$/.test(ver)) throw new Error('Release 标题不是版本号');
-        var url = j.html_url || '', assets = j.assets || [];
-        for (var i = 0; i < assets.length; i++) {
-          if (/sms_forwarder-ota\.bin$/.test(assets[i].name || '')) { url = assets[i].browser_download_url || url; break; }
+        var assets = j.assets || [], pick = '';
+        /* 单卡/双卡固件在同一个 Release 里：按本机 profile 选对应 OTA 包，
+         * 兼容旧 Release 只带 sms_forwarder-ota.bin 的情况 */
+        var want = dualSim()
+          ? [/sms_forwarder-dual-ota\.bin$/, /sms_forwarder-ota\.bin$/]
+          : [/sms_forwarder-single-ota\.bin$/, /sms_forwarder-ota\.bin$/];
+        for (var w = 0; w < want.length && !pick; w++) {
+          for (var i = 0; i < assets.length; i++) {
+            if (want[w].test(assets[i].name || '') && assets[i].browser_download_url) { pick = assets[i].browser_download_url; break; }
+          }
         }
+        var url = pick || j.html_url || '';
         var out = { version: ver, url: url, notes: j.body || '', at: Date.now() };
         otaRemoteSave(out);
         return out;

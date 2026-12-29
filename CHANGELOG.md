@@ -4,6 +4,16 @@
 单/双卡固件共用版本号，构建目录/包名区分：
 `sms_forwarder-single-ota.bin` / `sms_forwarder-dual-ota.bin`。
 
+## 2026-12-29（CI 每日发布 + 网页 OTA 指向 fork）
+
+- `.github/workflows/firmware.yml`：新增每日定时（UTC 00:00，北京时间 08:00）自动构建并发布；
+  每次发布同时构建单卡与双卡 profile（`sms_forwarder-single-{merged,ota}.bin`、
+  `sms_forwarder-dual-{merged,ota}.bin` + `latest.json`），Release 标题为版本号 `YYYYMMDD.HHMM`，
+  tag 为 `v<版本号>`；PR 仅编译不发布。推送到 master 或手动 `workflow_dispatch` 同样触发。
+- 网页「固件升级」版本检查改查本 fork（`lism/sms_forwarding`）的 latest release，
+  并按本机单/双卡 profile 选择对应的 OTA 资产（保留旧 `sms_forwarder-ota.bin` 回退）。
+- 网页 eSIM 切卡提示条：驻网完成后更新为完成态、超时改为超时提示，不再一直停留在「正在重新注册网络」。
+
 ## 2026-12-25（P8，来电通知，代码已合入、待 soak 结束后烧录验收）
 
 - 新增来电通知：`at_client` 识别 `RING` / `+CLCC(dir=1,stat=4)` / `NO CARRIER`，

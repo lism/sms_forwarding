@@ -286,9 +286,15 @@ Bark 的 body 与钉钉/飞书/PushPlus/Server酱/Gotify/Telegram 的正文末�
 - `target`：已写入、等待重启后生效的版本
 - `state` / `progress` / `message`：升级进度与最近一次结果（失败原因给页面直接显示）
 
-远端版本信息**不在设备端**：页面直接请求
-`https://api.github.com/repos/chenxuuu/sms_forwarding/releases/latest`，读 `name`（Release 标题就是版本号）
-和 `assets` 里的下载地址，结果缓存在浏览器 `localStorage`（12 小时）。
+远端版本信息**不在设备端**：页面直接请求本 fork 的
+`https://api.github.com/repos/lism/sms_forwarding/releases/latest`，读 `name`（Release 标题就是版本号）
+和 `assets` 里对应 profile 的下载地址（双卡设备选 `sms_forwarder-dual-ota.bin`，单卡选
+`sms_forwarder-single-ota.bin`，旧 Release 的 `sms_forwarder-ota.bin` 兜底），结果缓存在浏览器 `localStorage`（12 小时）。
+
+fork 的 GitHub Actions（`.github/workflows/firmware.yml`）在每天 UTC 00:00（北京时间 08:00）自动
+构建单卡 + 双卡固件并发布一个 Release（tag `v<版本号>`，标题为 `YYYYMMDD.HHMM`，同时上传
+4 个 bin 和 `latest.json`）；推送到 master 或手动 `workflow_dispatch` 也会触发。fork 上首次启用
+定时工作流可能需要在仓库 Actions 页确认已启用。
 
 ### POST /ota
 
