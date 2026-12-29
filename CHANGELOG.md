@@ -13,6 +13,8 @@
 - 网页「固件升级」版本检查改查本 fork（`lism/sms_forwarding`）的 latest release，
   并按本机单/双卡 profile 选择对应的 OTA 资产（保留旧 `sms_forwarder-ota.bin` 回退）。
 - 网页 eSIM 切卡提示条：驻网完成后更新为完成态、超时改为超时提示，不再一直停留在「正在重新注册网络」。
+- 修复 `idf/CMakeLists.txt` 不识别环境变量 `PROJECT_VER` 的问题：此前 CI 传入的版本号没生效，
+  固件内置版本号退回到实际构建时刻，和 Release 标题/版本号不一致；现在两者一致。
 
 ## 2026-12-25（P8，来电通知，代码已合入、待 soak 结束后烧录验收）
 
