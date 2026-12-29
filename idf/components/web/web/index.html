@@ -2464,12 +2464,19 @@ jsQR 1.4.0 — https://github.com/cozmo/jsQR — Apache License 2.0
                                                           : !!(s && s.modem_ready);
           if (ready) {
             clearInterval(ESIM.timer); ESIM.timer = null;
-            toast(simName(slot) + ' 已重新注册网络', 'ok');
-            /* 驻网 ready 与 modem_busy 释放几乎同时，稍等一下再读，避免撞到重启窗口 */
-            if (esimSlot() === slot) setTimeout(function(){ if (esimSlot() === slot) loadEsim(); }, 1000);
+            var okMsg = simName(slot) + ' 已重新注册网络';
+            toast(okMsg, 'ok');
+            /* 提示条不能一直停在「正在重新注册网络」，等驻网完成后改成完成态 */
+            if (esimSlot() === slot) {
+              $('esimTip').innerHTML = '<span class="l-ok">' + esc(okMsg) + '</span>';
+              /* 驻网 ready 与 modem_busy 释放几乎同时，稍等一下再读，避免撞到重启窗口 */
+              setTimeout(function(){ if (esimSlot() === slot) loadEsim(); }, 1000);
+            }
           } else if (tries > 50) {
             clearInterval(ESIM.timer); ESIM.timer = null;
-            toast(simName(slot) + ' 等待超时，请到「设备」页查看模组状态', 'err');
+            var errMsg = simName(slot) + ' 等待超时，请到「设备」页查看模组状态';
+            toast(errMsg, 'err');
+            if (esimSlot() === slot) $('esimTip').innerHTML = '<span class="l-err">' + esc(errMsg) + '</span>';
           }
         }).catch(function(){});
       }, 2000);
@@ -2983,6 +2990,7 @@ jsQR 1.4.0 — https://github.com/cozmo/jsQR — Apache License 2.0
     '测试失败': 'Test failed',
     '已保存': 'Saved',
     '已切换': 'Switched',
+    '已切换，模组正在重新注册网络（约 20 秒）': 'Switched; the modem is re-registering on the network (about 20 s)',
     '已删除': 'Deleted',
     '已启用': 'Enabled',
     '已停用': 'Disabled',
@@ -3089,6 +3097,8 @@ jsQR 1.4.0 — https://github.com/cozmo/jsQR — Apache License 2.0
     ,['下次 ', 'Next ']
     ,[' 天', ' d']
     ,[' 秒', ' s']
+    ,[' 已重新注册网络', ' re-registered on the network']
+    ,[' 等待超时，请到「设备」页查看模组状态', ' wait timed out; check the modem status on the Device page']
   ];
   function langMode(){
     var v = LS.getItem(LANG_KEY);
