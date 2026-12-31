@@ -103,9 +103,15 @@ static void heartbeat_task(void *arg)
     while (1) {
         const char *ip = wifi_ip();
         bool wifi_up = wifi_connected();
+        bool has_ip = wifi_up && ip && ip[0] && strcmp(ip, "0.0.0.0") != 0;
 
-        /* 1) 本机健康：自己的 HTTP 端口还能连上吗？连不上说明服务已挂，只能重启 */
-        if (probe_self_web()) {
+        /* 1) 本机健康：自己的 HTTP 端口还能连上吗？连不上说明服务已挂，只能重启。
+         *    WiFi 断开/还没拿到 IP 时 probe_self_web() 必然失败，那是网络问题不是
+         *    Web 服务挂了，不能计入本机失败（否则断网约 90 秒就会重启设备，启动时
+         *    WiFi 还没恢复又连续失败，最后卡进配网模式）。等 WiFi 恢复拿到 IP 再自检。 */
+        if (!has_ip) {
+            s_self_fail = 0;
+        } else if (probe_self_web()) {
             if (s_self_fail > 0) {
                 log_line("本机 Web 服务恢复正常");
             }
@@ -143,11 +149,16 @@ static void heartbeat_task(void *arg)
             s_inet_fail++;
             if (s_inet_fail == HB_FAIL_RECONNECT) {
                 log_line("外网连续 %d 次不可达，主动重连 WiFi", s_inet_fail);
-                wifi_kick();
+                /* WiFi 已经断开时不用再踢：wifi.c 的断线重连定时器每 3 秒会自己重试 */
+                if (wifi_up) {
+                    wifi_kick();
+                }
             } else if (s_inet_fail % HB_FAIL_WARN == 0) {
                 log_line("外网持续不可达（%d 次，WiFi %s），继续重试，不重启设备", s_inet_fail,
                          wifi_up ? "已连接" : "未连接");
-                wifi_kick();
+                if (wifi_up) {
+                    wifi_kick();
+                }
             } else {
                 log_line("外网探测失败 %d 次（WiFi %s）", s_inet_fail,
                          wifi_up ? "已连接" : "未连接");

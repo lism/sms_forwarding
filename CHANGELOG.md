@@ -4,6 +4,17 @@
 单/双卡固件共用版本号，构建目录/包名区分：
 `sms_forwarder-single-ota.bin` / `sms_forwarder-dual-ota.bin`。
 
+## 2026-12-31（WiFi 断网不再误重启、不再误入配网）
+
+- 心跳本机 Web 自检：`wifi_connected()` 为假或没有有效 IP 时不计入「本机 Web 无响应」，
+  清零计数并跳过自检（此前 WiFi 一断约 90 秒就被 `esp_restart()`，启动时 WiFi 还没恢复又连续失败）。
+- 外网探测失败后的 `wifi_kick()` 仅在 WiFi 已连接时调用；未连接时交给 `wifi.c` 的 3 秒断线重连定时器。
+- 配网触发阈值由连续 3 次启动失败放宽到 20 次（`WIFI_BOOT_FAILS_PORTAL`，每次约 30 秒，约 10 分钟），
+  路由器重启 1~3 分钟不再被当成「要重新配网」。
+- 配网模式（AP+STA）下 STA 仍在后台重连：恢复并拿到 IP 后，启动满约 55 秒（等 `ota_confirm` 的 45 秒
+  确认窗口过去）自动 `esp_restart()` 回到正常模式，不用重新配网。
+- 文档同步：`idf/docs/architecture.md`、`build-flash.md`、`modules.md`、`idf/README.md`、`README.md`、`AGENTS.md`。
+
 ## 2026-12-29（CI 每日发布 + 网页 OTA 指向 fork）
 
 - `.github/workflows/firmware.yml`：新增每日定时（UTC 00:00，北京时间 08:00）自动构建并发布；

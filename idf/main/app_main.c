@@ -25,6 +25,10 @@
 /** 启动通知里的加签通道最多等 NTP 多久；超时也照发（签名可能被服务器拒绝） */
 #define BOOT_TIME_WAIT_MS 30000
 
+/** 已保存账号连续启动连不上多少次后进配网模式：每次约 30 秒（等 20s + 10s 后重启），
+ *  20 次约 10 分钟。路由器重启一般 1~3 分钟，不能一断就进配网让人重新配置。 */
+#define WIFI_BOOT_FAILS_PORTAL 20
+
 /**
  * 启动顺序（与旧 Arduino 固件保持一致，但 Web 更早可用）：
  *  1. 日志 + 配置（NVS）
@@ -163,33 +167,53 @@ void app_main(void)
 
     esp_err_t err = wifi_start(20000);
     if (err != ESP_OK) {
-        /* 没账号，或连续 3 次都连不上已保存的账号（多半是路由器改了密码）：
-         * 开热点让人用手机配网，配好自动重启，避免设备永远失联。 */
-        bool need_portal = !wifi_configured() || wifi_boot_fails() >= 3;
-        if (need_portal) {
-            if (!wifi_configured()) {
-                log_line("还没有 WiFi 账号，进入配网模式");
-            } else {
-                log_line("连续 %d 次连不上 %s，进入配网模式重新设置", wifi_boot_fails(), wifi_ssid());
-            }
-            if (wifi_portal_start() == ESP_OK) {
-                char hint[128];
-                snprintf(hint, sizeof(hint), "手机连热点 %s（无密码），浏览器打开 http://192.168.4.1/",
-                         wifi_portal_ssid());
-                log_line("%s", hint);
-                while (1) {
-                    vTaskDelay(pdMS_TO_TICKS(60000));
+        /* 没账号立即进配网；已保存账号但连续多次启动都连不上（约 10 分钟，多半是
+         * 路由器长时间断电/改了密码）才进配网，避免路由器重启几分钟就误入配网。 */
+        bool need_portal = !wifi_configured() || wifi_boot_fails() >= WIFI_BOOT_FAILS_PORTAL;
+        if (!need_portal) {
+            log_line("WiFi 连接超时（连续第 %d 次），10 秒后重启重试...", wifi_boot_fails());
+            vTaskDelay(pdMS_TO_TICKS(10000));
+            esp_restart();
+        }
+        if (!wifi_configured()) {
+            log_line("还没有 WiFi 账号，进入配网模式");
+        } else {
+            log_line("连续 %d 次连不上 %s，进入配网模式重新设置", wifi_boot_fails(), wifi_ssid());
+        }
+        if (wifi_portal_start() == ESP_OK) {
+            char hint[128];
+            snprintf(hint, sizeof(hint), "手机连热点 %s（无密码），浏览器打开 http://192.168.4.1/",
+                     wifi_portal_ssid());
+            log_line("%s", hint);
+            while (1) {
+                /* 配网模式是 AP+STA：STA 仍按断线重连定时器重试。WiFi 恢复并拿到 IP 后
+                 * 直接重启回到正常启动流程，不用用户再重新配一次网。配网页保存账号
+                 * 后自己也会重启。 */
+                vTaskDelay(pdMS_TO_TICKS(1000));
+                const char *ip = wifi_ip();
+                if (!(wifi_connected() && ip && ip[0] && strcmp(ip, "0.0.0.0") != 0)) {
+                    continue;
+                }
+                /* 配网模式下 OTA 确认任务在启动 45 秒后会确认新固件；先等它确认完再
+                 * 重启，免得把还没确认的 OTA 镜像复位回滚掉。 */
+                TickType_t up = xTaskGetTickCount();
+                TickType_t need = pdMS_TO_TICKS(55000);
+                if (up < need) {
+                    vTaskDelay(need - up);
+                }
+                ip = wifi_ip();
+                if (wifi_connected() && ip && ip[0] && strcmp(ip, "0.0.0.0") != 0) {
+                    log_line("配网期间 WiFi 已恢复（IP: %s），重启进入正常模式", ip);
+                    vTaskDelay(pdMS_TO_TICKS(300));
+                    esp_restart();
                 }
             }
-            log_line("配网模式启动失败，保持控制台可读（60 秒后重试提示）");
-            while (1) {
-                log_line("设备未配置 WiFi，无法联网");
-                vTaskDelay(pdMS_TO_TICKS(60000));
-            }
         }
-        log_line("WiFi 连接超时，10 秒后重启重试...");
-        vTaskDelay(pdMS_TO_TICKS(10000));
-        esp_restart();
+        log_line("配网模式启动失败，保持控制台可读（60 秒后重试提示）");
+        while (1) {
+            log_line("设备未配置 WiFi，无法联网");
+            vTaskDelay(pdMS_TO_TICKS(60000));
+        }
     }
 
     web_server_start();

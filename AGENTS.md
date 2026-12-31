@@ -72,8 +72,10 @@ python tools/serial_capture.py COM3 60  # 抓日志（直接 monitor/开串口�
 - NVS 命名空间与键名和 Arduino 版本完全一致，可从 Arduino 固件原地升级。
 - WiFi 账号优先级：NVS `sms_wifi`（`ssid`/`pass`，热点配网写入）> menuconfig 的 `CONFIG_WIFI_*`；
   用到编译期账号时**首次启动会写进 NVS**，否则 OTA 到不带 `CONFIG_WIFI_*` 的固件（CI 包）会断网进配网；
-  没有账号或连续 3 次连不上时进配网模式（`net/wifi_portal.c`，热点 `SMS-Forwarder-XXXX`，192.168.4.1）。
+  没有账号或已保存账号连续 20 次启动连不上（约 10 分钟）时进配网模式（`net/wifi_portal.c`，热点 `SMS-Forwarder-XXXX`，192.168.4.1）；
+  配网是 AP+STA，STA 恢复拿到 IP 且启动满 55 秒（等 OTA 确认）后 `app_main` 自动重启退出配网。
   配网 httpd 与主 Web 不会同时占用 80 端口。
+  心跳的本机 Web 自检只在 WiFi 已连接且有 IP 时计数，外网不可达的 `wifi_kick()` 也只在 WiFi 已连接时调用。
 - **静态 IP**：存在 `sms_config`（`netStatic` / `netIp` / `netGw` / `netMask` / `netDns`）。
   `wifi_apply_net_config()` 在 `esp_wifi_start()` 前先 `esp_netif_dhcpc_stop()` 再 `esp_netif_set_ip_info()`；
   DHCP 停掉后没有自动 DNS，`netDns` 留空时用网关。配置非法（掩码不连续、IP 与网关不同网段、网络/广播地址）
