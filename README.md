@@ -107,14 +107,16 @@
 
 ### 方式一：烧现成固件（不用装编译环境）
 
-1. 从 [Releases](../../releases/latest) 下载 `sms_forwarder-merged.bin`
+1. 从 [Releases](../../releases/latest) 下载整片包：单卡 `sms_forwarder-single-merged.bin`，双卡 `sms_forwarder-dual-merged.bin`
 2. 烧录（Chrome / Edge 打开 [ESP Launchpad](https://espressif.github.io/esp-launchpad/)）：
-   - 芯片选 **ESP32-C3**，地址填 `0x0`，选刚下载的 `sms_forwarder-merged.bin`
+   - 芯片选 **ESP32-C3**，地址填 `0x0`，选刚下载的 `*-merged.bin`
    - 或命令行：`esptool.py --chip esp32c3 -p COM3 write_flash 0x0 sms_forwarder-merged.bin`
 3. 配网：连热点 `SMS-Forwarder-XXXX`（无密码）→ 打开 <http://192.168.4.1/> → 选 WiFi、输密码 → 自动重启入网
 
-> **已经在用的设备别烧整包**：整包会用 0xFF 覆盖 NVS，配置全丢。
-> 用 `idf.py flash`，或只写 `0x0/0x8000/0x20000` 三段；装好后也能直接在后台「固件升级」上传 ota 包。
+> ⚠️ **已经在用的设备别烧 merged 整片包**（不论新老版本）：整片镜像从 `0x0` 写到 app 末尾，会用 0xFF 覆盖 `0x9000` 的 NVS，
+> **WiFi 账号、推送通道、SIM 标签/APN/本机号/来电通知、SIM PIN、黑名单、定时任务全部丢失**，重启后只能重新配网。
+> 升级请用：① 网页「固件升级」上传对应的 `*-ota.bin`（不动 NVS，推荐）；② `idf.py flash`；
+> ③ esptool 只写 `0x0/0x8000/0x20000` 三段，不要覆盖 `0x9000`。merged 整片包只用于全新芯片或要清空配置。
 
 固件在每次推送后由 GitHub Actions 自动构建，功能和源码编译的完全一致。
 

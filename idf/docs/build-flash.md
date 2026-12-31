@@ -68,6 +68,17 @@ idf.py -p COM3 flash         # 按实际串口修改
   app `0x20000`。**不要用 merged bin 覆盖 `0x0`**（会把 `0x9000` 的 NVS 配置抹成 0xFF）。
 - `ota_data_initial` 只在首次/救砖时写；正常 OTA 由 otadata 记录当前槽。
 
+> ⚠️ **已经在用的设备升级，禁止烧 `*-merged.bin` 整片包**（不论新老分区布局）：
+> merged 镜像从 `0x0` 写到 app 末尾，会用 `0xFF` 把 `0x9000` 的 NVS 分区一起覆盖，
+> **WiFi 账号、钉钉/推送通道、SIM 标签/APN/本机号/来电通知、SIM PIN、黑名单、定时任务等全部丢失**。
+> 设备重启后会进入「无 WiFi 账号 → 配网模式」（热点 `SMS-Forwarder-XXXX`），只能重新配网并逐项恢复配置。
+> 正确做法：
+> 1. 网页「固件升级」上传对应的 `sms_forwarder-{single,dual}-ota.bin`（不动 NVS，推荐）；
+> 2. 或 `idf.py -p COMx flash`（只写 bootloader/分区表/app 与 `ota_data_initial`）；
+> 3. 或 esptool 手动只写 `0x0`（bootloader）、`0x8000`（partition-table）、`0x20000`（app），跳过 `0x9000` NVS。
+>
+> merged 整片包只用于**全新芯片或准备清空配置**的场景（首次烧录原厂固件可用）。
+
 ### 3.1 OTA 上传
 
 1. 网页「固件升级」上传 **app 镜像**（`sms_forwarder.bin`，不是 merged 包），文件内
@@ -82,7 +93,7 @@ Copy-Item idf/build/sms_forwarder.bin      idf/dist/sms_forwarder-single-ota.bin
 Copy-Item idf/build-dual/sms_forwarder.bin idf/dist/sms_forwarder-dual-ota.bin
 ```
 
-CI 发布的是单卡包；双卡 OTA 需自行构建并使用 `sms_forwarder-dual-ota.bin`。
+CI 发布同时包含单卡与双卡，按设备 profile 选 `sms_forwarder-single-ota.bin` 或 `sms_forwarder-dual-ota.bin`（网页「立即检查更新」会自动选对）。
 
 ## 4. 查看日志
 

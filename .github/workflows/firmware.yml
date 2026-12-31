@@ -132,8 +132,12 @@ jobs:
             | `sms_forwarder-dual-ota.bin` | 双卡固件 · 已有设备网页升级 | 后台「固件升级」上传，**不要**用 merged 包 |
             | `latest.json` | 版本清单（浏览器检查失败时的手动兜底） | 不用管 |
 
-            **从旧版本（单分区布局）升级**：第一次必须用 `idf.py flash` 或分段写
-            `0x0/0x8000/0x20000`，**不要**用 merged 包覆盖 `0x0`——它会把 NVS 抹成 0xFF，配置全丢。
+            ⚠️ **已经有配置的设备升级，禁止烧 `*-merged.bin` 整片包**（不论新老版本）：merged 从 `0x0` 写到 app 末尾，
+            会把 `0x9000` 的 NVS 分区一起覆盖成 0xFF，**WiFi 账号、推送通道、SIM 标签/APN/本机号/来电通知、SIM PIN、黑名单、定时任务全部丢失**，
+            重启后进入配网模式（热点 `SMS-Forwarder-XXXX`），只能重新配网并逐项恢复配置。
+            升级请用：① 网页「固件升级」上传对应 `*-ota.bin`（不动 NVS，推荐）；② `idf.py -p COMx flash`；
+            ③ esptool 只写 `0x0`（bootloader）、`0x8000`（partition-table）、`0x20000`（app），不要覆盖 `0x9000`。
+            merged 整片包只用于**全新芯片或要清空配置**的场景。从旧版本（单分区布局）升级时同样禁止用 merged 包。
 
             **单卡 / 双卡不要混刷**：按设备固件 profile 选对应文件；网页「立即检查更新」会按设备自动选对 OTA 包。
           files: |

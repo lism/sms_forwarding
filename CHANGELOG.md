@@ -14,6 +14,11 @@
 - 配网模式（AP+STA）下 STA 仍在后台重连：恢复并拿到 IP 后，启动满约 55 秒（等 `ota_confirm` 的 45 秒
   确认窗口过去）自动 `esp_restart()` 回到正常模式，不用重新配网。
 - 文档同步：`idf/docs/architecture.md`、`build-flash.md`、`modules.md`、`idf/README.md`、`README.md`、`AGENTS.md`。
+- 烧录说明补强（`build-flash.md`、`README.md`、`README.en.md`、CI Release 说明）：**已有配置的设备禁止烧
+  `*-merged.bin` 整片包**——它从 `0x0` 覆盖到 app 末尾，会把 `0x9000` 的 NVS（WiFi 账号、推送通道、SIM 标签/APN/
+  本机号/来电通知、SIM PIN、黑名单、定时任务）抹成 0xFF，重启后进入配网模式只能重新配网；升级请用网页 OTA
+  `*-ota.bin`（不动 NVS）、`idf.py flash`，或 esptool 只写 `0x0/0x8000/0x20000`。CI 发布说明同步改为同时列出
+  单卡/双卡 merged 与 ota 包，并修正「CI 只发单卡包」的过期描述。
 
 ## 2026-12-29（CI 每日发布 + 网页 OTA 指向 fork）
 

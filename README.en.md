@@ -106,14 +106,18 @@ Two options, pick one.
 
 ### Option 1: flash a prebuilt image (no toolchain needed)
 
-1. Download `sms_forwarder-merged.bin` from [Releases](../../releases/latest)
+1. Download the full image from [Releases](../../releases/latest): `sms_forwarder-single-merged.bin` (single SIM) or `sms_forwarder-dual-merged.bin` (dual SIM)
 2. Flash it (open [ESP Launchpad](https://espressif.github.io/esp-launchpad/) in Chrome / Edge):
    - Chip **ESP32-C3**, address `0x0`, pick the file you just downloaded
    - Or on the command line: `esptool.py --chip esp32c3 -p COM3 write_flash 0x0 sms_forwarder-merged.bin`
 3. Provision WiFi: join the `SMS-Forwarder-XXXX` hotspot (no password) → open <http://192.168.4.1/> → pick your WiFi, enter the password → it reboots onto your network
 
-> **Do not flash the merged image onto a device already in use**: it fills gaps with 0xFF and wipes NVS, losing all settings.
-> Use `idf.py flash`, or write only `0x0/0x8000/0x20000`; once provisioned you can also upload an OTA package from the web UI.
+> ⚠️ **Never flash the merged image onto a device already in use** (any version): the image spans `0x0` to the end of the app
+> and fills gaps with 0xFF, wiping the NVS partition at `0x9000` — **WiFi credentials, push channels, SIM labels/APN/own
+> numbers/call notify, SIM PIN, blacklist and schedules are all lost** and the device boots into provisioning mode.
+> To upgrade use: (1) upload the matching `*-ota.bin` in the web UI (NVS preserved, recommended), (2) `idf.py flash`,
+> or (3) write only `0x0/0x8000/0x20000` with esptool (do not overwrite `0x9000`). Use merged images only for a blank chip
+> or when you intend to wipe configuration.
 
 GitHub Actions builds the firmware on every push; it is identical to a local build.
 
