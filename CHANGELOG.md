@@ -4,6 +4,32 @@
 单/双卡固件共用版本号，构建目录/包名区分：
 `sms_forwarder-single-ota.bin` / `sms_forwarder-dual-ota.bin`。
 
+## 2027-01-02（推送不丢通知 + 持久化事件日志 + 开机顺序修复）
+
+- **推送失败可恢复（不丢通知）**：保留快速即时重试（每次推送最多 3 次尝试，第 2/3 次前等 1s/2s），
+  只对「可能没送到」的失败（`status=0` 超时/DNS/连接失败、5xx、429）重试；仍失败则把通道序号/名称、
+  类型、槽位、标题、正文前 512 字节、时间戳写入 NVS 命名空间 `sms_pushq`（最多 8 条，满时丢最旧并记事件）。
+  notify 任务空闲等待期间按 15s→30s→60s…（上限 300s）后台补发，超过 24 小时/40 次或通道已删除/禁用
+  则放弃；外网恢复（心跳回调）调 `push_pending_kick()` 立即重试。HTTPS 会话全程串行（`s_push_io_lock`），
+  2xx 已送达/4xx 配置错误不入队，`/push_test` 不进入待发队列；NVS 不可用时降级为仅日志。
+  启动后自动加载上次未发完的待发项；入队/补发成功/放弃/丢弃写日志 + 事件。
+- **持久化事件日志（新模块 `core/src/diag.c` + `core/include/core/diag.h`）**：NVS 命名空间 `sms_diag`，
+  循环 32 条（每条 ≤127 字节，写满覆盖最旧），时间戳 NTP 已同步用本地 `YYYYMMDD HH:MM:SS`，
+  未同步用 `T+<uptime>s`；NVS 失败时降级为普通日志。新增 `GET /diag`（Basic 认证，分块输出 JSON
+  `{"success":true,"capacity":32,"count":N,"events":[...]}`，旧→新）。埋点覆盖启动/复位原因/启动次数、
+  WiFi 连断与配网进出、心跳外网阈值/恢复/本机 Web 重启、模组初始化/PIN 解锁/PUK/基站掉线/自愈级别/恢复/告警、
+  短信收到（槽位/发件人/长度/分段，不含正文）/转发/入队/队列满丢弃、推送各通道成功/失败/待发入队/补发成功/放弃、
+  OTA 开始/写入/校验失败/确认/超时。`/health`、`/status`、`/log` 既有格式不变。
+- **开机通知等待外网可达**：`app_main` 发送启动通知前先做 DNS+TCP 探测（目标 `CONFIG_HEARTBEAT_HOST`:
+  `CONFIG_HEARTBEAT_PORT`，复用 `net_probe_tcp()`），每 1 秒重试、最多等 25 秒；成功即发，超时照发并记事件；
+  只影响启动通知路径，不推迟 Web 服务与模组初始化。加签通道仍串联等 NTP（最多 30 秒）。
+- **SIM PIN 解锁前移**：`modem.c` 初始化在 `ATI` 后立即读取 `AT+CPIN?`，对 `SIM REMOVED`/`NOT READY`/
+  超时等上电过渡态重试 6 次（间隔 400ms），`READY`/`SIM PIN` 无额外延迟；读到 `SIM PIN` 且配置了 PIN
+  立即用掩码命令 `AT+CPIN="****"` 解锁并确认 `READY`，再进入注册等待；读到 `SIM PIN` 但未配置 PIN
+  只记提示日志并跳过 30 次注册轮询；持续 `SIM REMOVED`/`NOT INSERTED` 仍走原有注册轮询/超时流程。
+  保持每槽每次启动最多 2 次尝试、PUK 不自动尝试、日志绝不回显 PIN、解锁后照旧复核短信直报配置。
+- 文档同步：`idf/docs/architecture.md`、`idf/docs/modules.md`、`idf/docs/api.md`。
+
 ## 2026-12-31（WiFi 断网不再误重启、不再误入配网）
 
 - 心跳本机 Web 自检：`wifi_connected()` 为假或没有有效 IP 时不计入「本机 Web 无响应」，

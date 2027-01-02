@@ -89,7 +89,7 @@ HTTP 服务本身不受影响，页面还能正常打开和刷新。
 
 ### GET /health
 
-稳定性巡检接口（需 Basic 认证，JSON；不触发 AT、不写 NVS，仅读快照）：
+稳定性巡检接口（需 Basic 认证，JSON；不触发 AT、不写 NVS，仅读快照；格式保持不变）：
 
 ```json
 {"success":true,"uptime_s":1234,"reset_reason":"power_on","reset_code":1,
@@ -106,6 +106,25 @@ HTTP 服务本身不受影响，页面还能正常打开和刷新。
 - 单卡 profile 同样可用，数组/对象自然少掉 slot1 的任务；
 - 每 30 分钟另有一条 `[HEALTH] heap free=... | task ...` 日志；soak 脚本见
   `tools/soak_poll.ps1`（默认 72h、60 秒，CSV 追加，uptime 回退记 REBOOT）。
+
+### GET /diag
+
+持久化事件日志查询（需 Basic 认证，与 `/health` 相同；只读 NVS 快照，不触发 AT、不写 NVS）：
+
+```json
+{"success":true,"capacity":32,"count":3,"events":[
+  "20270102 08:00:01 启动 v20270102.0800 复位=power_on(1) 启动次数=7",
+  "20270102 08:00:03 WiFi已连接 IP 192.168.1.20",
+  "20270102 08:00:08 推送[邮件] 成功"
+]}
+```
+
+- `events` 按时间从旧到新，最多 `capacity`（32）条；写满后覆盖最旧，掉电/重启不丢；
+- 每条事件带时间戳：NTP 已同步为本地 `YYYYMMDD HH:MM:SS`，未同步为 `T+<开机秒数>s`；
+- 单条事件上限 127 字节（长内容按 UTF-8 边界截断）；记录启动/复位、WiFi/配网、心跳、模组/PIN/自愈、
+  短信收发元数据（槽位/发件人/长度/分段，不存正文）、推送各通道结果与待发队列变化、OTA；
+- 分块输出（`httpd_resp_send_chunk`），不占大块连续内存；NVS 不可用时自动降级，接口仍返回
+  `events` 为空数组。`/log`（RAM 200 行）与 `/health` 格式不变。
 
 ### GET /config
 
@@ -196,6 +215,7 @@ HTTP 服务本身不受影响，页面还能正常打开和刷新。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
+| GET | `/diag` | 持久化事件日志（NVS 环形 32 条，`{"success":true,"capacity":32,"count":N,"events":[...]}`，从旧到新，需 Basic 认证；详见上文 `/diag` 章节） |
 | GET | `/log` | 最近 200 行日志（JSON 字符串数组），单行超过 192 字节会从 UTF-8 字符边界截断；含 `AT> 命令 → 应答 [结果]` 格式的原始 AT 交互，前端可按「AT指令」过滤 |
 | GET | `/decode?pdu=<hex>` | 解析一条 SMS-DELIVER PDU，返回发送者/时间/文本/长短信信息 |
 | GET | `/selftest?url=<https地址>` | HTTPS 连通性自检（CA bundle / TLS / DNS），默认测试 baidu |
@@ -265,6 +285,7 @@ Bark 的 body 与钉钉/飞书/PushPlus/Server酱/Gotify/Telegram 的正文末�
 
 参数校验复用 `config_push_channel_valid()`，缺必填项时返回「通道参数不完整」；
 推送失败（含平台返回业务失败）返回 `success:false` 与原因，方便直接定位问题。
+测试推送走同步单通道 `push_send_channel()`（保留 1s/2s 即时重试），**不进入持久化待发队列**。
 
 ### POST /mail_test
 

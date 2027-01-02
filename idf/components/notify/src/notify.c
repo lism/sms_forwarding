@@ -6,6 +6,7 @@
 #include <time.h>
 
 #include "core/config.h"
+#include "core/diag.h"
 #include "core/log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -48,7 +49,12 @@ static void notify_worker(void *arg)
     }
 
     while (1) {
-        if (xQueueReceive(s_queue, job, portMAX_DELAY) != pdTRUE) {
+        /* 队列空闲时间顺便驱动持久化待发队列的重试（不另起任务省堆栈，
+         * 也天然与邮件/推送串行，TLS 不会并发） */
+        uint32_t idle = push_pending_idle_ms();
+        TickType_t wait = (idle == 0xFFFFFFFFu) ? portMAX_DELAY : pdMS_TO_TICKS(idle);
+        if (xQueueReceive(s_queue, job, wait) != pdTRUE) {
+            push_pending_retry_step();
             continue;
         }
         if (job->do_push) {
@@ -69,6 +75,7 @@ void notify_init(void)
         log_line("通知队列创建失败");
         return;
     }
+    push_pending_init();
     xTaskCreate(notify_worker, "notify", 8192, NULL, 3, NULL);
     log_line("通知任务已启动");
 }
@@ -82,6 +89,10 @@ static void enqueue(notify_job_t *job)
     if (xQueueSend(s_queue, job, pdMS_TO_TICKS(1000)) != pdTRUE) {
         __sync_sub_and_fetch(&s_pending, 1);
         log_line("通知队列已满，丢弃本次通知");
+        diag_event("通知队列已满，丢弃通知（类型=%d）", (int)job->kind);
+    } else {
+        diag_event("通知已入队（类型=%d 邮件=%d 推送=%d）", (int)job->kind, job->do_email ? 1 : 0,
+                   job->do_push ? 1 : 0);
     }
 }
 

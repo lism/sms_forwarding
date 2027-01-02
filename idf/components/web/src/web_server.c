@@ -1350,6 +1350,7 @@ esp_err_t web_server_start(void)
     register_uri(s_server, "/decode", HTTP_GET, handler_decode);
     register_uri(s_server, "/status", HTTP_GET, handler_status);
     register_uri(s_server, "/health", HTTP_GET, handler_health);
+    register_uri(s_server, "/diag", HTTP_GET, handler_diag);
     register_uri(s_server, "/config", HTTP_GET, handler_config);
     register_uri(s_server, "/selftest", HTTP_GET, handler_selftest);
     register_uri(s_server, "/push_test", HTTP_POST, handler_push_test);

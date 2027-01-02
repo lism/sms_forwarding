@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "core/config.h"
+#include "core/diag.h"
 #include "core/log.h"
 #include "esp_http_server.h"
 #include "esp_mac.h"
@@ -338,6 +339,7 @@ static esp_err_t handler_save(httpd_req_t *req)
         return ESP_OK;
     }
     log_line("配网完成：SSID=%s，IP 方式=%s，1.5 秒后重启", ssid, use_static ? "固定" : "DHCP");
+    diag_event("配网保存成功（IP方式=%s），重启", use_static ? "固定" : "DHCP");
 
     httpd_resp_set_type(req, "text/html; charset=utf-8");
     httpd_resp_sendstr(req, "<!doctype html><meta charset=utf-8>"

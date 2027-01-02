@@ -88,6 +88,7 @@ esp_err_t handler_save(httpd_req_t *req);
 esp_err_t handler_log(httpd_req_t *req);
 esp_err_t handler_status(httpd_req_t *req);
 esp_err_t handler_health(httpd_req_t *req);
+esp_err_t handler_diag(httpd_req_t *req);
 esp_err_t handler_config(httpd_req_t *req);
 esp_err_t handler_decode(httpd_req_t *req);
 esp_err_t handler_selftest(httpd_req_t *req);

@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "core/config.h"
+#include "core/diag.h"
 #include "core/log.h"
 #include "esp_system.h"
 #include "esp_timer.h"
@@ -26,7 +27,7 @@ static int s_self_fail;
 static int s_ok_count;
 
 /** 目标可达性探测：域名解析 + TCP 连接（带超时）。 */
-static bool tcp_probe(const char *host, uint16_t port, int timeout_ms)
+bool net_probe_tcp(const char *host, uint16_t port, int timeout_ms)
 {
     if (!host || !host[0]) {
         return false;
@@ -78,7 +79,7 @@ static bool probe_self_web(void)
     if (!ip || !ip[0] || strcmp(ip, "0.0.0.0") == 0) {
         return false;
     }
-    return tcp_probe(ip, 80, 2000);
+    return net_probe_tcp(ip, 80, 2000);
 }
 
 static void report_ip(const char *ip)
@@ -121,6 +122,7 @@ static void heartbeat_task(void *arg)
             log_line("本机 Web 无响应 %d/%d", s_self_fail, HB_SELF_FAIL_RESTART);
             if (s_self_fail >= HB_SELF_FAIL_RESTART) {
                 log_line("本机服务持续无响应，重启设备");
+                diag_event("本机Web连续无响应%d次，重启设备", s_self_fail);
                 vTaskDelay(pdMS_TO_TICKS(300));
                 esp_restart();
             }
@@ -130,10 +132,11 @@ static void heartbeat_task(void *arg)
 
         /* 2) 外网健康：DNS + TCP 探测。外网断只影响通知，不重启设备 */
         bool inet_ok =
-            wifi_up && tcp_probe(CONFIG_HEARTBEAT_HOST, CONFIG_HEARTBEAT_PORT, HB_PROBE_TIMEOUT_MS);
+            wifi_up && net_probe_tcp(CONFIG_HEARTBEAT_HOST, CONFIG_HEARTBEAT_PORT, HB_PROBE_TIMEOUT_MS);
         if (inet_ok) {
             if (s_inet_fail > 0) {
                 log_line("外网连接已恢复（此前失败 %d 次）", s_inet_fail);
+                diag_event("外网恢复（此前连续失败%d次）", s_inet_fail);
                 if (s_cb) {
                     s_cb(HB_EVENT_RECOVERED, ip);
                 }
@@ -149,6 +152,7 @@ static void heartbeat_task(void *arg)
             s_inet_fail++;
             if (s_inet_fail == HB_FAIL_RECONNECT) {
                 log_line("外网连续 %d 次不可达，主动重连 WiFi", s_inet_fail);
+                diag_event("外网连续不可达%d次，重连WiFi", s_inet_fail);
                 /* WiFi 已经断开时不用再踢：wifi.c 的断线重连定时器每 3 秒会自己重试 */
                 if (wifi_up) {
                     wifi_kick();
@@ -156,6 +160,9 @@ static void heartbeat_task(void *arg)
             } else if (s_inet_fail % HB_FAIL_WARN == 0) {
                 log_line("外网持续不可达（%d 次，WiFi %s），继续重试，不重启设备", s_inet_fail,
                          wifi_up ? "已连接" : "未连接");
+                if (s_inet_fail == HB_FAIL_WARN) {
+                    diag_event("外网持续不可达%d次，仍未恢复", s_inet_fail);
+                }
                 if (wifi_up) {
                     wifi_kick();
                 }

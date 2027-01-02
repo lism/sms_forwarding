@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "core/diag.h"
 #include "core/log.h"
 #include "esp_app_format.h"
 #include "esp_ota_ops.h"
@@ -112,6 +113,7 @@ esp_err_t ota_begin(size_t image_size)
         s_info.state = OTA_STATE_ERROR;
         unlock();
         log_line("固件升级：找不到 OTA 分区（分区表不是 app0/app1 布局？）");
+        diag_event("OTA 开始失败：找不到OTA分区");
         return ESP_ERR_NOT_FOUND;
     }
     if (image_size < OTA_MIN_IMAGE || image_size > part->size) {
@@ -119,6 +121,7 @@ esp_err_t ota_begin(size_t image_size)
                  (unsigned)image_size, (unsigned)part->size);
         s_info.state = OTA_STATE_ERROR;
         unlock();
+        diag_event("OTA 开始失败：镜像大小%u超出分区容量", (unsigned)image_size);
         return ESP_ERR_INVALID_SIZE;
     }
 
@@ -129,6 +132,7 @@ esp_err_t ota_begin(size_t image_size)
         set_message("内存不足，无法开始升级");
         s_info.state = OTA_STATE_ERROR;
         unlock();
+        diag_event("OTA 开始失败：内存不足");
         return ESP_ERR_NO_MEM;
     }
     s_info.state = OTA_STATE_RECEIVING;
@@ -137,6 +141,8 @@ esp_err_t ota_begin(size_t image_size)
     unlock();
 
     log_line("固件升级：开始接收，共 %u 字节，写入分区 %s", (unsigned)image_size, part->label);
+    diag_event("OTA 开始：接收镜像 %uKB，目标分区 %s", (unsigned)(image_size / 1024),
+               part->label);
     return ESP_OK;
 }
 
@@ -179,6 +185,7 @@ static esp_err_t start_partition(void)
         return err;
     }
     log_line("固件升级：镜像校验通过（%s），已擦除分区 %s 并开始写入", s_new_version, s_part->label);
+    diag_event("OTA 镜像校验通过：v%s，写入分区 %s", s_new_version, s_part->label);
     free_head();
     return ESP_OK;
 }
@@ -203,6 +210,7 @@ esp_err_t ota_write(const void *data, size_t len)
             s_started = false;
         }
         unlock();
+        diag_event("OTA 写入失败：收到数据超过声明长度");
         return ESP_ERR_INVALID_SIZE;
     }
 
@@ -225,6 +233,7 @@ esp_err_t ota_write(const void *data, size_t len)
                 free_head();
                 unlock();
                 log_line("固件升级失败：%s", s_info.message);
+                diag_event("OTA 失败：%s", s_info.message);
                 return err;
             }
         }
@@ -238,6 +247,8 @@ esp_err_t ota_write(const void *data, size_t len)
             esp_ota_abort(s_handle);
             s_started = false;
             unlock();
+            log_line("固件升级失败：%s", s_info.message);
+            diag_event("OTA 写入失败：%s", esp_err_to_name(err));
             return err;
         }
     }
@@ -273,6 +284,7 @@ esp_err_t ota_end(void)
             s_started = false;
         }
         unlock();
+        diag_event("OTA 失败：固件未接收完整");
         return ESP_ERR_INVALID_SIZE;
     }
     s_info.state = OTA_STATE_VERIFYING;
@@ -287,6 +299,7 @@ esp_err_t ota_end(void)
         s_info.state = OTA_STATE_ERROR;
         unlock();
         log_line("固件升级失败：镜像校验不通过（%s）", esp_err_to_name(err));
+        diag_event("OTA 失败：镜像校验不通过（%s）", esp_err_to_name(err));
         return err;
     }
 
@@ -297,6 +310,7 @@ esp_err_t ota_end(void)
         s_info.state = OTA_STATE_ERROR;
         unlock();
         log_line("固件升级失败：切换启动分区失败（%s）", esp_err_to_name(err));
+        diag_event("OTA 失败：切换启动分区失败（%s）", esp_err_to_name(err));
         return err;
     }
 
@@ -304,6 +318,7 @@ esp_err_t ota_end(void)
     snprintf(body, sizeof(body), "固件升级完成：%s → %s，设备即将重启（约 20 秒）。",
              s_info.current, s_new_version);
     log_line("固件升级完成：%s → %s，即将重启", s_info.current, s_new_version);
+    diag_event("OTA 写入完成：v%s → v%s，重启生效", s_info.current, s_new_version);
 
     lock();
     snprintf(s_info.message, sizeof(s_info.message), "固件已写入，正在重启");
@@ -330,6 +345,7 @@ void ota_abort(void)
         set_message("上传中断，设备仍运行原固件");
         s_info.state = OTA_STATE_ERROR;
         log_line("固件升级：上传中断，已放弃本次写入");
+        diag_event("OTA 上传中断，已放弃本次写入");
     }
     unlock();
 }
@@ -355,6 +371,7 @@ static void confirm_task(void *arg)
 
     if (!wifi_connected() && wifi_portal_ssid()[0] == '\0') {
         log_line("启动 %d 秒仍无网络，暂不确认新固件（下次复位会自动回滚）", OTA_CONFIRM_LIMIT_MS / 1000);
+        diag_event("OTA 回滚确认超时：%d秒无网络，未确认新固件", OTA_CONFIRM_LIMIT_MS / 1000);
         vTaskDelete(NULL);
         return;
     }
@@ -365,8 +382,10 @@ static void confirm_task(void *arg)
         state == ESP_OTA_IMG_PENDING_VERIFY) {
         if (esp_ota_mark_app_valid_cancel_rollback() == ESP_OK) {
             log_line("新固件 %s 已确认有效（%s）", s_info.current, running->label);
+            diag_event("OTA 新固件 v%s 已确认有效", s_info.current);
         } else {
             log_line("确认新固件失败，下次复位可能回滚");
+            diag_event("OTA 确认新固件失败，重启可能回滚");
         }
     }
     vTaskDelete(NULL);
@@ -387,6 +406,7 @@ void ota_init(void)
                    state == ESP_OTA_IMG_PENDING_VERIFY;
     if (pending) {
         log_line("检测到待确认的新固件 %s（%s），联网稳定后确认", s_info.current, running->label);
+        diag_event("OTA 检测到待确认新固件 v%s", s_info.current);
         xTaskCreate(confirm_task, "ota_confirm", 3072, NULL, 3, NULL);
     } else {
         log_line("固件版本 %s（分区 %s）", s_info.current, running ? running->label : "?");

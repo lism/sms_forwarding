@@ -6,6 +6,7 @@
 #include "lwip/inet.h"
 
 #include "core/config.h"
+#include "core/diag.h"
 #include "core/log.h"
 #include "net/mdns.h"
 #include "esp_check.h"
@@ -57,6 +58,9 @@ static void event_handler(void *arg, esp_event_base_t base, int32_t id, void *da
             log_line("WiFi 已连上 AP，等待获取 IP...");
             break;
         case WIFI_EVENT_STA_DISCONNECTED:
+            if (s_connected) {
+                diag_event("WiFi断开（原IP %s）", s_ip);
+            }
             s_connected = false;
             s_ip[0] = '\0';
             snprintf(s_ip, sizeof(s_ip), "0.0.0.0");
@@ -77,6 +81,7 @@ static void event_handler(void *arg, esp_event_base_t base, int32_t id, void *da
         snprintf(s_ip, sizeof(s_ip), IPSTR, IP2STR(&evt->ip_info.ip));
         s_connected = true;
         log_line("WiFi 已连接，IP: %s", s_ip);
+        diag_event("WiFi已连接 IP %s", s_ip);
         if (s_events) {
             xEventGroupSetBits(s_events, WIFI_CONNECTED_BIT);
         }

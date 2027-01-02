@@ -27,6 +27,7 @@
 #include <time.h>
 
 #include "core/config.h"
+#include "core/diag.h"
 #include "core/log.h"
 #include "core/util.h"
 #include "modem/modem_log.h"
@@ -349,6 +350,7 @@ static void netmon_task(void *arg)
                 offline_stamp(&ctx->offline_wall, ctx->offline_up, stamp, sizeof(stamp));
                 int mins = offline_minutes(ctx->offline_up);
                 MODEM_LOG_LINE(ctx->port->slot, "基站注册已恢复（%s，掉线约 %d 分钟）", csq, mins);
+                diag_event("模组%d 基站注册恢复（掉线约%d分钟）", slot + 1, mins);
                 if (ctx->alerted) {
                     char detail[192];
                     snprintf(detail, sizeof(detail),
@@ -399,6 +401,7 @@ static void netmon_task(void *arg)
             char stamp[40];
             offline_stamp(&ctx->offline_wall, ctx->offline_up, stamp, sizeof(stamp));
             MODEM_LOG_LINE(ctx->port->slot, "确认掉线（自 %s 起），开始自动重连", stamp);
+            diag_event("模组%d 确认掉线，开始自愈", slot + 1);
         }
 
         /* 切卡等模组独占操作进行中：其流程自管复位与驻网等待，
@@ -449,6 +452,7 @@ static void netmon_task(void *arg)
                          "自 %s 起掉线，已连续 %d 次飞行模式重连（含软/硬重启）均未成功，仍在持续重试",
                          stamp, ctx->round);
                 MODEM_LOG_LINE(ctx->port->slot, "自愈 %d 轮均失败，发送一次通知：%s", ctx->round, detail);
+                diag_event("模组%d 自愈%d轮均失败，通知用户", slot + 1, ctx->round);
                 emit(ctx, MODEM_NET_FAILED, detail);
                 ctx->alerted = true;
             } else {
@@ -460,21 +464,26 @@ static void netmon_task(void *arg)
 
         bool ok = false;
         if (ctx->step == 1) {
+            diag_event("模组%d 自愈1/3：飞行模式重启射频", slot + 1);
             ok = rf_cycle(ctx) && wait_registered(ctx, NETMON_REG_WAIT_MS);
             if (!ok) {
                 air_hold_escalate(ctx); /* 这次飞行模式没能救回来：下次保持更久 */
             }
         } else if (ctx->step == 2) {
             MODEM_LOG_LINE(ctx->port->slot, "自愈 2/3：软重启模组（AT+CFUN=1,1）");
+            diag_event("模组%d 自愈2/3：软重启模组", slot + 1);
             ok = modem_soft_reset(slot, NETMON_RESET_TIMEOUT_MS);
         } else {
             MODEM_LOG_LINE(ctx->port->slot, "自愈 3/3：硬重启模组（EN 断电）");
+            diag_event("模组%d 自愈3/3：硬重启模组", slot + 1);
             ok = modem_hard_reset(slot, NETMON_RESET_TIMEOUT_MS);
         }
 
         if (ok) {
             MODEM_LOG_LINE(ctx->port->slot, "基站重连成功（第 %d 级措施，掉线约 %d 分钟）", ctx->step,
                      offline_minutes(ctx->offline_up));
+            diag_event("模组%d 第%d级自愈成功（掉线约%d分钟）", slot + 1, ctx->step,
+                       offline_minutes(ctx->offline_up));
             ctx->fail = 0;
             ctx->step = 0;
             ctx->round = 0;
@@ -484,6 +493,7 @@ static void netmon_task(void *arg)
             led_set_slot(slot, false);
         } else {
             MODEM_LOG_LINE(ctx->port->slot, "第 %d 级基站重连失败，继续升级处理", ctx->step);
+            diag_event("模组%d 第%d级自愈失败", slot + 1, ctx->step);
             vTaskDelay(pdMS_TO_TICKS(NETMON_STEP_GAP_MS));
         }
     }

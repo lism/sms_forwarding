@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "core/config.h"
+#include "core/diag.h"
 #include "core/log.h"
 #include "core/util.h"
 #include "esp_check.h"
@@ -142,77 +143,115 @@ static void enqueue_sim_unlock_job(modem_ctx_t *ctx)
     ctx->pin_unlock_pending = true;
 }
 
+/** AT+CPIN? 的过渡态：上电初期常见 SIM REMOVED / NOT INSERTED / NOT READY 或超时 */
+static bool cpin_is_transient(const char *status)
+{
+    return !status || status[0] == '\0' || strcmp(status, "NOT READY") == 0 ||
+           strcmp(status, "SIM REMOVED") == 0 || strcmp(status, "NOT INSERTED") == 0;
+}
+
+typedef enum {
+    SIM_STATE_UNAVAILABLE = 0, /* 读不到/无卡/过渡态：保持原注册轮询超时行为 */
+    SIM_STATE_READY,           /* SIM 已就绪 */
+    SIM_STATE_UNLOCKED,        /* 本次刚解锁成功 */
+    SIM_STATE_LOCKED,          /* 需要 PIN 但未配置/解锁失败/PUK：跳过注册等待 */
+} sim_state_t;
+
 /**
- * SIM PIN 自动解锁（只在 worker 上下文调用：do_init 或 JOB_SIM_UNLOCK）。
+ * 处理 SIM 状态与 PIN 解锁（只在 worker 上下文调用）。
+ * known_status 非空时直接按该状态处理（不再查一次 AT+CPIN?）。
  *
- * - 未配置 PIN：直接返回 true，不发任何 AT、不打日志（默认空 = 原行为）；
- * - 仅当 `AT+CPIN?` 恰为 `SIM PIN` 时尝试；每槽每次启动最多 2 次；
+ * - 未配置 PIN 且状态 READY/无卡：不发解锁命令（保持原行为）；
+ * - 未配置 PIN 但读到 `SIM PIN`：日志提示一次后返回 LOCKED（不再空等 30 次注册轮询）；
+ * - 配置了 PIN 且恰为 `SIM PIN` 时尝试解锁，每槽每次启动最多 2 次；
  * - `SIM PUK`/`SIM PUK2` 只报错一次，绝不给 PUK 猜测；
  * - 成功后再查一次 `AT+CPIN?` 确认 READY，并清零计数；
  * - 日志只打印“尝试/成功/失败”与槽号，**任何地方都不打印 PIN**；
  * - `AT+CPIN="…"` 用 at_command_masked，日志里只有掩码，回显行也丢弃。
  */
-static bool sim_unlock_ctx(modem_ctx_t *ctx)
+static sim_state_t sim_prepare_status(modem_ctx_t *ctx, const char *known_status)
 {
     if (!ctx) {
-        return false;
+        return SIM_STATE_UNAVAILABLE;
     }
+    const int slot = ctx->port->slot;
+    char status[32] = {0};
+    if (known_status) {
+        snprintf(status, sizeof(status), "%s", known_status);
+    } else {
+        char resp[256] = {0};
+        at_result_t r = at_command(&ctx->at, "AT+CPIN?", resp, sizeof(resp), 3000);
+        if (r == AT_RESULT_TIMEOUT || !cpin_parse_status(resp, status, sizeof(status))) {
+            return SIM_STATE_UNAVAILABLE;
+        }
+    }
+
+    if (strcmp(status, "READY") == 0) {
+        ctx->pin_attempts = 0;
+        ctx->pin_fail_logged = false;
+        return SIM_STATE_READY;
+    }
+
     char pin[9] = {0};
-    if (!config_get_sim_pin(ctx->port->slot, pin, sizeof(pin))) {
-        return true; /* 未配置 PIN：保持原行为 */
+    bool configured = config_get_sim_pin(slot, pin, sizeof(pin));
+    if (!configured) {
+        memset(pin, 0, sizeof(pin));
+        if (strstr(status, "PUK")) {
+            if (!ctx->pin_fail_logged) {
+                MODEM_LOG_LINE(slot, "[SIM] SIM 卡处于 %s 状态（需要 PUK 人工解锁，固件不会自动尝试）",
+                               status);
+                ctx->pin_fail_logged = true;
+            }
+            diag_event("SIM卡%d处于PUK锁定，跳过注册等待", slot + 1);
+            return SIM_STATE_LOCKED;
+        }
+        if (strstr(status, "PIN")) {
+            MODEM_LOG_LINE(slot, "[SIM] SIM 卡需要 %s 解锁，但未配置 PIN（槽 %d），跳过注册等待",
+                           status, slot + 1);
+            diag_event("SIM卡%d需要PIN但未配置，跳过注册等待", slot + 1);
+            return SIM_STATE_LOCKED;
+        }
+        /* NOT READY / SIM REMOVED / NOT INSERTED 等：不猜测，按原无卡/超时流程 */
+        return SIM_STATE_UNAVAILABLE;
     }
     if (!config_sim_pin_valid(pin)) {
         /* 防御：绝不把非法内容拼进 AT 命令（正常路径 load/Web 已校验） */
         memset(pin, 0, sizeof(pin));
         if (!ctx->pin_fail_logged) {
-            MODEM_LOG_LINE(ctx->port->slot, "Slot %d 的 PIN 配置格式非法，已忽略", ctx->port->slot + 1);
+            MODEM_LOG_LINE(slot, "Slot %d 的 PIN 配置格式非法，已忽略", slot + 1);
             ctx->pin_fail_logged = true;
         }
-        return false;
-    }
-
-    char resp[256] = {0};
-    char status[32] = {0};
-    at_result_t r = at_command(&ctx->at, "AT+CPIN?", resp, sizeof(resp), 3000);
-    bool parsed = (r != AT_RESULT_TIMEOUT) && cpin_parse_status(resp, status, sizeof(status));
-    if (!parsed) {
-        memset(pin, 0, sizeof(pin));
-        return false;
-    }
-    if (strcmp(status, "READY") == 0) {
-        ctx->pin_attempts = 0;
-        ctx->pin_fail_logged = false;
-        memset(pin, 0, sizeof(pin));
-        return true;
+        return SIM_STATE_LOCKED;
     }
     if (strstr(status, "PUK")) {
         if (!ctx->pin_fail_logged) {
-            MODEM_LOG_LINE(ctx->port->slot,
+            MODEM_LOG_LINE(slot,
                            "Slot %d 的 SIM 处于 %s 状态：需要 PUK 人工解锁，固件不会自动尝试",
-                           ctx->port->slot + 1, status);
+                           slot + 1, status);
             ctx->pin_fail_logged = true;
         }
+        diag_event("SIM卡%d处于PUK锁定，跳过注册等待", slot + 1);
         memset(pin, 0, sizeof(pin));
-        return false;
+        return SIM_STATE_LOCKED;
     }
     if (strcmp(status, "SIM PIN") != 0) {
         /* NOT READY / NOT INSERTED / SIM PIN2 等：不猜测、不消耗尝试次数 */
         memset(pin, 0, sizeof(pin));
-        return false;
+        return SIM_STATE_UNAVAILABLE;
     }
     if (ctx->pin_attempts >= 2) {
         if (!ctx->pin_fail_logged) {
-            MODEM_LOG_LINE(ctx->port->slot, "Slot %d 本次启动已尝试解锁 SIM PIN 2 次，不再重试",
-                           ctx->port->slot + 1);
+            MODEM_LOG_LINE(slot, "Slot %d 本次启动已尝试解锁 SIM PIN 2 次，不再重试", slot + 1);
             ctx->pin_fail_logged = true;
         }
+        diag_event("SIM卡%d PIN已尝试2次，不再重试", slot + 1);
         memset(pin, 0, sizeof(pin));
-        return false;
+        return SIM_STATE_LOCKED;
     }
 
     ctx->pin_attempts++;
-    MODEM_LOG_LINE(ctx->port->slot, "Slot %d 尝试解锁 SIM PIN（第 %d/2 次，PIN 不回显）",
-                   ctx->port->slot + 1, ctx->pin_attempts);
+    MODEM_LOG_LINE(slot, "Slot %d 尝试解锁 SIM PIN（第 %d/2 次，PIN 不回显）", slot + 1,
+                   ctx->pin_attempts);
 
     char cmd[32];
     snprintf(cmd, sizeof(cmd), "AT+CPIN=\"%s\"", pin);
@@ -231,18 +270,61 @@ static bool sim_unlock_ctx(modem_ctx_t *ctx)
         }
     }
     if (ready) {
-        MODEM_LOG_LINE(ctx->port->slot, "Slot %d SIM PIN 解锁成功", ctx->port->slot + 1);
+        MODEM_LOG_LINE(slot, "Slot %d SIM PIN 解锁成功", slot + 1);
+        diag_event("SIM卡%d PIN解锁成功", slot + 1);
         ctx->pin_attempts = 0;
         ctx->pin_fail_logged = false;
-        return true;
+        return SIM_STATE_UNLOCKED;
     }
     if (!ctx->pin_fail_logged) {
-        MODEM_LOG_LINE(ctx->port->slot,
+        MODEM_LOG_LINE(slot,
                        "Slot %d SIM PIN 解锁失败，请检查配置（本次启动最多尝试 2 次，不会无限重试）",
-                       ctx->port->slot + 1);
+                       slot + 1);
+        diag_event("SIM卡%d PIN解锁失败（第%d/2次）", slot + 1, ctx->pin_attempts);
         ctx->pin_fail_logged = true;
     }
-    return false;
+    return SIM_STATE_LOCKED;
+}
+
+/**
+ * 初始化时读取 SIM 状态：上电初期 AT+CPIN? 可能瞬时返回 SIM REMOVED / NOT READY / 超时，
+ * 这里重试几次（间隔 500ms）等状态稳定；读到 READY / SIM PIN / PUK 立即停止（零额外延迟）。
+ */
+static sim_state_t sim_prepare_ctx(modem_ctx_t *ctx)
+{
+    char status[32] = {0};
+    for (int i = 0; i < 6; i++) {
+        char resp[256] = {0};
+        status[0] = '\0';
+        at_result_t r = at_command(&ctx->at, "AT+CPIN?", resp, sizeof(resp), 1500);
+        if (r != AT_RESULT_TIMEOUT) {
+            cpin_parse_status(resp, status, sizeof(status));
+        }
+        if (status[0] && !cpin_is_transient(status)) {
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(400));
+    }
+    return sim_prepare_status(ctx, status[0] ? status : NULL);
+}
+
+/**
+ * SIM PIN 自动解锁（只在 worker 上下文调用：do_init 或 JOB_SIM_UNLOCK）。
+ * 未配置 PIN 时直接返回 true，不发任何 AT（保持原行为）。
+ */
+static bool sim_unlock_ctx(modem_ctx_t *ctx)
+{
+    if (!ctx) {
+        return false;
+    }
+    char pin[9] = {0};
+    bool configured = config_get_sim_pin(ctx->port->slot, pin, sizeof(pin));
+    memset(pin, 0, sizeof(pin));
+    if (!configured) {
+        return true; /* 未配置 PIN：保持原行为 */
+    }
+    sim_state_t st = sim_prepare_status(ctx, NULL);
+    return st == SIM_STATE_READY || st == SIM_STATE_UNLOCKED;
 }
 
 /** PDU 是纯十六进制、够长；用来和夹在中间的 AT 应答区分开 */
@@ -274,12 +356,18 @@ static void handle_urc(void *user, const char *line)
             }
             if (!pdu_decode_deliver(line, msg)) {
                 MODEM_LOG_LINE(ctx->port->slot, "PDU 解析失败: %s", line);
+                diag_event("短信[卡%d] PDU解析失败，已丢弃", ctx->port->slot + 1);
                 free(msg);
                 at_cnma_ack(&ctx->at);
                 return;
             }
             MODEM_LOG_LINE(ctx->port->slot, "收到短信 %s: %s（%s）", msg->sender, msg->text, msg->timestamp);
             ctx->rx_count++;
+            /* 事件日志只记元数据（槽位/发件人/长度/是否长短信分段），不存正文 */
+            diag_event("短信[卡%d] 发件人=%.20s 长度=%u 分段=%u/%u", ctx->port->slot + 1,
+                       msg->sender, (unsigned)strlen(msg->text),
+                       (unsigned)(msg->concat_total > 1 ? msg->concat_part : 1),
+                       (unsigned)(msg->concat_total > 1 ? msg->concat_total : 1));
             sms_assembler_feed(ctx->port->slot, msg);
             free(msg);
             /* +CSMS=1 时模组要等 AT+CNMA 才认为这条短信已送达；由 at_reader
@@ -874,6 +962,7 @@ static void do_init(modem_ctx_t *ctx, bool power_cycle)
     while (!wait_at_ready(ctx)) {
         if (++cycles >= 3) {
             MODEM_LOG_LINE(ctx->port->slot, "模组连续 3 次无响应，放弃本次初始化（可稍后点“硬重启模组”）");
+            diag_event("模组%d 初始化失败：AT连续3次无响应", ctx->port->slot + 1);
             ctx->init_done = true;
             return;
         }
@@ -891,9 +980,10 @@ static void do_init(modem_ctx_t *ctx, bool power_cycle)
     MODEM_LOG_LINE(ctx->port->slot, "模组型号: %s，固件: %s", ctx->model[0] ? ctx->model : "未知",
              ctx->version[0] ? ctx->version : "未知");
 
-    /* SIM PIN：仅在槽配置了 PIN 时动作（未配置时 helper 直接返回，不发 AT/不记日志）。
+    /* SIM 状态与 PIN：上电初期 AT+CPIN? 可能瞬时返回 SIM REMOVED / 超时，
+     * 先重试读到稳定状态；读到 SIM PIN 且配置了 PIN 则立即解锁。
      * 必须在 CSMS/CNMI/CMGF 与注册等待之前，否则 PIN 锁定时这些命令都会失败。 */
-    sim_unlock_ctx(ctx);
+    sim_state_t sim_st = sim_prepare_ctx(ctx);
 
     /* 模组可能停在飞行模式（自愈的射频重启被复位打断会遗留 CFUN=4）：
      * 这里强制拉回正常射频，否则 netmon 会把它当成用户主动开飞行模式而一直暂停。 */
@@ -959,14 +1049,32 @@ static void do_init(modem_ctx_t *ctx, bool power_cycle)
     /* 应用持久化的选网配置（默认自动选择） */
     apply_operator_selection(ctx);
 
-    if (wait_registered(ctx)) {
-        MODEM_LOG_LINE(ctx->port->slot, "网络已注册，模组就绪");
-        ctx->ready = true;
-        led_set_slot(ctx->port->slot, false);
-    } else {
-        MODEM_LOG_LINE(ctx->port->slot, "网络注册超时（无 SIM 卡或信号差），模组功能不可用");
+    /* 首次读取若还是过渡态/无卡，进入注册等待前再读一次状态：
+     * 已就绪/刚解锁则正常等注册；仍是 SIM PIN（未配 PIN 或失败）则跳过等待；
+     * 持续 SIM REMOVED/NOT INSERTED 保持原行为（照常注册轮询直至超时）。 */
+    if (sim_st == SIM_STATE_UNAVAILABLE) {
+        sim_st = sim_prepare_status(ctx, NULL);
+        if (sim_st == SIM_STATE_UNLOCKED) {
+            ctx->sms_cfg_dirty = true; /* 解锁后复核短信直报配置 */
+        }
+    }
+
+    const int slot = ctx->port->slot;
+    if (sim_st == SIM_STATE_LOCKED) {
+        MODEM_LOG_LINE(slot, "SIM 卡未解锁或不可用，跳过注册等待（解锁后由网络守护恢复）");
+        diag_event("模组%d SIM卡未解锁，跳过注册等待", slot + 1);
         ctx->ready = false;
-        led_set_slot(ctx->port->slot, true);
+        led_set_slot(slot, true);
+    } else if (wait_registered(ctx)) {
+        MODEM_LOG_LINE(slot, "网络已注册，模组就绪");
+        diag_event("模组%d 初始化完成，网络已注册", slot + 1);
+        ctx->ready = true;
+        led_set_slot(slot, false);
+    } else {
+        MODEM_LOG_LINE(slot, "网络注册超时（无 SIM 卡或信号差），模组功能不可用");
+        diag_event("模组%d 初始化超时：网络未注册", slot + 1);
+        ctx->ready = false;
+        led_set_slot(slot, true);
     }
     ctx->init_done = true;
     /* 注册/附着过程中模组可能又把 +CNMI 清回默认值，这里强制复核一次 */

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stdint.h>
 
 #include "core/config.h"
 
@@ -37,3 +38,22 @@ void push_send_all_filtered(int slot, const char *title, const char *message,
 /** 向所有已启用且配置有效的通道推送。 */
 void push_send_all(int slot, const char *title, const char *message, const char *timestamp,
                    push_kind_t kind);
+
+/* ---- 持久化待发队列（网络类失败后落 NVS，由 notify 空闲循环按退避重试） ---- */
+
+/**
+ * 初始化待发队列并加载 NVS 中上次未发完的条目。需在 NVS 初始化后、
+ * notify 工作任务启动前调用。NVS 不可用时自动降级（只记普通日志）。
+ */
+void push_pending_init(void);
+
+/**
+ * 通知任务下一轮可阻塞等待的毫秒数（0 = 立即重试；0xFFFFFFFF = 没有待发项）。
+ */
+uint32_t push_pending_idle_ms(void);
+
+/** 执行一次到期的待发重试（单条、单次 HTTP 尝试，不阻塞入队路径）。 */
+void push_pending_retry_step(void);
+
+/** 网络恢复时调用：让所有待发项尽快重试一次。 */
+void push_pending_kick(void);

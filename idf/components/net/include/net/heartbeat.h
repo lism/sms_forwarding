@@ -10,6 +10,10 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stdint.h>
+
+/** 目标可达性探测：域名解析 + TCP 连接（带超时），供心跳与开机等待外网共用。 */
+bool net_probe_tcp(const char *host, uint16_t port, int timeout_ms);
 
 typedef enum {
     HB_EVENT_IP_CHANGED = 0, /* IP 发生变化（启动后首次拿到 IP 不算） */

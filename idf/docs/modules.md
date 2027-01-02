@@ -44,6 +44,20 @@ JSON 转义、URL 编码、Base64、HMAC-SHA256→Base64（钉钉/飞书签名�
   `[HEALTH] heap free=... min=... largest=... | task name=...`，不另建任务/大缓冲。
 - 启动日志：`[HEALTH] boot_count=... reset_reason=... version=... profile=... heap_free=...KB`。
 
+### diag（`core/diag.h`，持久化事件日志）
+
+- NVS 命名空间 `sms_diag`，键 `seq`（累计写入序号）与 `ev00..ev31`（环形 32 条，写满覆盖最旧），
+  每条字符串最多 127 字节（按 UTF-8 边界截断，控制字符替换为空格）；互斥锁保护写入/读取。
+- 时间戳：`time(NULL) >= 1700000000`（NTP 已同步）用本地时间 `YYYYMMDD HH:MM:SS `，否则 `T+<uptime>s `。
+- `diag_event(fmt, ...)`：格式化后写 NVS 并 `nvs_commit`；NVS 不可用/写失败时降级为普通 `log_line`，
+  不让主流程失败或阻塞。`diag_init()` 在 `config_init()` 之后调用，可重复调用。
+- 查询：`diag_event_count()`、`diag_copy_line(index, buf, cap)`（0=最旧），`GET /diag` 分块导出。
+- 埋点：启动（版本/复位原因/启动次数）、WiFi 连接/断开、配网进出与保存、心跳外网失败阈值/恢复/
+  本机 Web 重启、模组初始化完成/超时、SIM PIN 解锁成功/失败/PUK/未配置、基站掉线/自愈级别/恢复/告警、
+  短信收到（槽位/发件人/长度/分段，不含正文）、转发/入队/队列满丢弃、推送单通道成功/失败/待发入队/
+  补发成功/放弃/丢弃、OTA 开始/写入/校验/失败/重启确认/超时。
+- 容量 32 × 128B，配合推送待发队列（8 × 约 680B）仍远低于 24KB NVS 分区。
+
 ## modem
 
 ### at_client
@@ -100,9 +114,17 @@ JSON 转义、URL 编码、Base64、HMAC-SHA256→Base64（钉钉/飞书签名�
 ### modem（服务层）
 
 - 作业队列（初始化 / 发送短信 / 原始 AT / ping / HTTP 访问 / 软重启 / 硬重启），作业对象在堆上传递；
-- 初始化流程：EN 断电重启 → `AT` 握手 → `ATI` 识别型号 → `AT+CGACT=0,1`（ML307Y 跳过）
-  → `apply_sms_config()`（`AT+CNMI=2,2,0,0,0` + `AT+CMGF=0`）→ `apply_apn()`
-  → `AT+COPS`（按配置选网）→ `AT+CEREG?` 等注册 → 注册后再跑一次 `modem_sms_config_check()`；
+- 初始化流程：EN 断电重启 → `AT` 握手 → `ATI` 识别型号 → 读取 SIM 状态/`SIM PIN` 解锁
+  （`AT+CPIN?` 对 `SIM REMOVED`/`NOT READY`/超时等过渡态重试 6 次×400ms；`READY`/`SIM PIN` 立即返回）
+  → `AT+CFUN?`（残留飞行模式恢复）→ `AT+CGACT=0,1`（ML307Y/ML307A 跳过）
+  → `apply_sms_config()`（`AT+CNMI=2,2,0,0,0` + `AT+CMGF=0`）→ `detect_self_phone()` → `AT+CREG=2`/`CEREG=2`
+  → `apply_apn()` → `AT+COPS`（按配置选网）→ 再读一次 SIM 状态（首次为过渡态时）
+  → `AT+CEREG?` 等注册 → 注册后再跑一次 `modem_sms_config_check()`；
+- **SIM PIN**：仅在槽配置了 PIN（`config_get_sim_pin(slot)`）时自动解锁，每槽每次启动最多 2 次；
+  读到 `SIM PIN` 且配置了 PIN 立即用 `AT+CPIN="****"`（`at_command_masked`，日志/回显不出现 PIN）解锁并校验
+  `READY`；读到 `SIM PIN` 但未配置 PIN 只记一条提示日志并**跳过** 30 次注册轮询（不再空等）；
+  `SIM PUK` 只报错一次不猜测；持续 `SIM REMOVED`/`NOT INSERTED` 仍走原来的注册轮询/超时流程；
+  解锁成功后在初始化末尾照旧复核 `+CNMI`；`+CPIN: SIM PIN` URC 仍会排队一次解锁作业；
 - **APN**：`apply_apn()` 在选网之前下发。配置留空时 `AT+CGDCONT=1,"IP",""`（模组按 SIM 自动选择）
   并 `AT+CGAUTH=1,0` 清掉残留认证；手填时 `AT+CGDCONT=1,"IP","<apn>"`，若同时有用户名/密码则
   `AT+CGAUTH=1,1,"<user>","<pass>"`（PAP）。ML307Y 的 `AT+CGAUTH=?` 限制用户名/密码各 16 字符，
@@ -241,8 +263,17 @@ POST JSON 多一个 `self_phone` 字段，GET 多一个 `self_phone` 查询参�
 
 响应体业务码校验（钉钉/飞书/PushPlus/Server酱/Telegram）：`esp_http_client_perform()` 会把响应体读走，
 所以响应体要在 `HTTP_EVENT_ON_DATA` 回调里自己攒一份，`esp_http_client_read_response()` 只能拿到空串。
-重试只看「可能没送到」：传输层失败（status=0）、5xx、429 最多 3 次；2xx 已送达不再重试，
-否则一条短信会推 2~3 条通知。
+重试分两层：
+- **即时重试**：每次推送最多 3 次尝试（第 2、3 次前分别等 1s、2s），只看「可能没送到」——
+  传输层失败（status=0：超时/DNS/连接失败）、5xx、429；2xx 已送达（含业务失败）不再重试，
+  4xx 视为配置错误不重试，避免一条短信推 2~3 条。
+- **持久化待发队列**（`push_pending_*`）：即时重试仍网络类失败时，把通道序号/名称、类型、槽位、
+  标题、正文前 512B、时间戳写入 NVS `sms_pushq`（最多 8 条，满了丢最旧并记事件）。notify 任务空闲
+  时按 15s→30s→60s…（上限 300s）后台重试，每次单条单次 HTTP，成功移除并记事件；达到 40 次、
+  保存超 24 小时、或对应通道已删除/禁用/改名则放弃并记日志 + 事件；外网恢复（心跳回调）调用
+  `push_pending_kick()` 立即重试。所有 HTTPS（即时/补发/`/push_test`）共用一把互斥锁串行化。
+- 待发重试不阻塞短信转发/通知入队；NVS 打开失败时降级为仅日志。启动日志会打印加载条数，
+  入队/补发成功/放弃/丢弃都会写 `diag_event`，可用 `GET /diag` 查看。
 
 ## forwarder
 
@@ -309,13 +340,14 @@ POST JSON 多一个 `self_phone` 字段，GET 多一个 `self_phone` 查询参�
 ## web
 
 - 源码按资源拆分，新增接口放对应文件、处理函数统一在 `web_internal.h` 声明：
-  - `web_server.c`：路由注册、Basic 认证、表单解析、/save /config /status /health /log；
+  - `web_server.c`：路由注册、Basic 认证、表单解析、/save /config /status /health /diag /log；
+    （`web_health_api.c` 提供 `/health` 与 `/diag`，`/diag` 分块输出持久化事件）
   - `web_json.c`：统一 JSON 响应（`web_json_ok/fail`）与表格行；`web_at.c`：AT 应答取行/取字段；
   - `web_sms_api.c`：发短信、PDU 解码诊断；`web_query_api.c`：ATI/信号/SIM/驻网/WiFi 查询、原始 AT；
   - `web_modem_api.c`：保号 Ping/HTTP、飞行模式、模组重启、网络自检；
   - `web_sys_api.c`：重连 WiFi/重启、推送与邮件测试、定时任务；
   - `web_ota_api.c`：升级状态与上传；`web_esim_api.c`：eSIM 启停/删除/APDU 透传；
-- `web_server_start()`：80 端口，Basic 认证，5 个 socket，LRU 清理，`max_uri_handlers = 40`（当前注册 34 条）；
+- `web_server_start()`：80 端口，Basic 认证，5 个 socket，LRU 清理，`max_uri_handlers = 40`（当前注册 36 条）；
 - 首页：读取 `EMBED_TXTFILES` 内嵌的 `web/index.html`，替换 17 个 `%KEY%` 占位符，
   推送通道表单片段动态生成，按 2KB 分块发送；
 - 长耗时接口用 `httpd_req_async_handler_begin()` 转独立任务，响应完成后

@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "core/config.h"
+#include "core/diag.h"
 #include "core/log.h"
 #include "core/util.h"
 #include "esp_system.h"
@@ -206,6 +207,8 @@ static void forwarder_task(void *arg)
             }
         }
 
+        diag_event("转发短信[卡%d] 发件人=%.20s 长度=%u", ev->slot + 1, ev->sender,
+                   (unsigned)strlen(ev->text));
         notify_sms(ev->slot, ev->sender, ev->text, ev->timestamp);
         free(ev);
     }
@@ -241,6 +244,7 @@ static void on_sms_complete(int slot, const char *sender, const char *text,
     snprintf(ev->text, sizeof(ev->text), "%s", text);
     if (xQueueSend(s_queue, &ev, pdMS_TO_TICKS(1000)) != pdTRUE) {
         log_line("转发队列已满，丢弃短信");
+        diag_event("转发队列已满[卡%d] 发件人=%.20s，丢弃短信", slot + 1, sender ? sender : "");
         free(ev);
     }
 }

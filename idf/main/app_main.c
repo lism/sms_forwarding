@@ -2,12 +2,14 @@
 #include <string.h>
 
 #include "core/config.h"
+#include "core/diag.h"
 #include "core/health.h"
 #include "sdkconfig.h"
 #include "core/log.h"
 #include "esim/esim.h"
 #include "esp_heap_caps.h"
 #include "esp_system.h"
+#include "esp_timer.h"
 #include "forwarder/forwarder.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -18,12 +20,18 @@
 #include "net/wifi.h"
 #include "net/wifi_portal.h"
 #include "notify/notify.h"
+#include "notify/push.h"
 #include "ota/ota.h"
 #include "sched/sched.h"
 #include "web/web_server.h"
 
 /** 启动通知里的加签通道最多等 NTP 多久；超时也照发（签名可能被服务器拒绝） */
 #define BOOT_TIME_WAIT_MS 30000
+
+/** 发送启动通知前等待外网可达：每 1 秒探测一次，最多等 25 秒 */
+#define BOOT_NET_WAIT_MS 25000
+#define BOOT_NET_RETRY_MS 1000
+#define BOOT_NET_PROBE_TIMEOUT_MS 3000
 
 /** 已保存账号连续启动连不上多少次后进配网模式：每次约 30 秒（等 20s + 10s 后重启），
  *  20 次约 10 分钟。路由器重启一般 1~3 分钟，不能一断就进配网让人重新配置。 */
@@ -47,7 +55,38 @@ static void on_net_event(heartbeat_event_t ev, const char *ip)
     if (ev == HB_EVENT_IP_CHANGED) {
         forwarder_notify_device("设备网络地址已变化", "DHCP 重新分配了地址，请使用新地址访问", url);
     } else if (ev == HB_EVENT_RECOVERED) {
+        /* 外网恢复：让持久化待发队列立即补发，不必等下一次退避定时 */
+        push_pending_kick();
         forwarder_notify_device("设备网络已恢复", "网络心跳连续失败后已自动恢复", url);
+    }
+}
+
+/**
+ * 开机发送启动通知前等待外网可达：DNS + TCP 探测 heartbeat 目标主机。
+ * 只影响启动通知这一条路径，不推迟 Web 服务/模组初始化；超时后照发，
+ * 网络类失败由推送待发队列兜底继续重试。
+ */
+static void boot_wait_internet(void)
+{
+    int64_t start = esp_timer_get_time();
+    int tries = 0;
+    while (1) {
+        tries++;
+        if (net_probe_tcp(CONFIG_HEARTBEAT_HOST, CONFIG_HEARTBEAT_PORT,
+                          BOOT_NET_PROBE_TIMEOUT_MS)) {
+            if (tries > 1) {
+                log_line("启动通知：外网已可达（第 %d 次探测成功）", tries);
+            }
+            return;
+        }
+        int64_t elapsed_ms = (esp_timer_get_time() - start) / 1000;
+        if (elapsed_ms >= BOOT_NET_WAIT_MS) {
+            log_line("启动通知：等待外网可达超时（%d 秒，探测 %d 次），仍发送启动通知",
+                     BOOT_NET_WAIT_MS / 1000, tries);
+            diag_event("启动等待外网超时%ds，仍发送启动通知", BOOT_NET_WAIT_MS / 1000);
+            return;
+        }
+        vTaskDelay(pdMS_TO_TICKS(BOOT_NET_RETRY_MS));
     }
 }
 
@@ -154,12 +193,15 @@ void app_main(void)
              (unsigned)(esp_get_free_heap_size() / 1024));
 
     config_init();
+    diag_init();
     health_init();
     esp_reset_reason_t reset = esp_reset_reason();
     log_line("[HEALTH] boot_count=%u reset_reason=%d(%s) version=%s profile=%s heap_free=%uKB",
              (unsigned)health_boot_count(), (int)reset, health_reset_reason_text(reset),
              health_version(), health_profile_name(),
              (unsigned)(heap_caps_get_free_size(MALLOC_CAP_8BIT) / 1024));
+    diag_event("启动 v%s 复位=%s(%d) 启动次数=%u", health_version(),
+               health_reset_reason_text(reset), (int)reset, (unsigned)health_boot_count());
     notify_init();
     forwarder_init();
     sched_init();
@@ -181,6 +223,7 @@ void app_main(void)
             log_line("连续 %d 次连不上 %s，进入配网模式重新设置", wifi_boot_fails(), wifi_ssid());
         }
         if (wifi_portal_start() == ESP_OK) {
+            diag_event("进入配网模式（启动连不上WiFi）");
             char hint[128];
             snprintf(hint, sizeof(hint), "手机连热点 %s（无密码），浏览器打开 http://192.168.4.1/",
                      wifi_portal_ssid());
@@ -204,6 +247,7 @@ void app_main(void)
                 ip = wifi_ip();
                 if (wifi_connected() && ip && ip[0] && strcmp(ip, "0.0.0.0") != 0) {
                     log_line("配网期间 WiFi 已恢复（IP: %s），重启进入正常模式", ip);
+                    diag_event("配网期间WiFi恢复，重启退出配网");
                     vTaskDelay(pdMS_TO_TICKS(300));
                     esp_restart();
                 }
@@ -259,6 +303,11 @@ void app_main(void)
 
     bool indep = false, time_dep = false;
     boot_notice_targets(&indep, &time_dep);
+
+    /* 发送前先等外网可达（只挡启动通知这条路径，最多 25 秒；超时照发） */
+    if (indep || time_dep) {
+        boot_wait_internet();
+    }
 
     /* 没有加签通道，或时间已经就绪：一次发完，不用等 */
     if (!time_dep || time_sync_ready()) {
